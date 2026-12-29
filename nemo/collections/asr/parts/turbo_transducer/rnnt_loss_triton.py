@@ -43,13 +43,14 @@ def _rnnt_fwd_kernel(
     BLOCK_SIZE: tl.constexpr,
     PARALLELIZE_OVER_SRC: tl.constexpr,
     USE_FP64: tl.constexpr,
+    DIAG_BOUND: tl.constexpr,
 ):
     """
     Forward kernel for RNN-T loss.
 
     Calculations are performed in float32 or float64 based on USE_FP64.
     PARALLELIZE_OVER_SRC: if True, offsets enumerate src positions; if False, tgt positions.
-    Only alpha values for valid positions are written (and later read), alpha does not require initialization.
+    Only valid alpha values are written. The previous diagonal stays in registers.
 
     The loss is NaN for the lengths that exceed the size of the lattice (no out-of-bounds memory access),
     and infinite if there is no alignment with non-zero probability.
@@ -61,14 +62,9 @@ def _rnnt_fwd_kernel(
     src_len = tl.load(src_lengths_ptr + batch_i).to(tl.int64)
     tgt_len = tl.load(tgt_lengths_ptr + batch_i).to(tl.int64)
 
-    if (src_len > max_src_len or tgt_len < 0) or tgt_len >= max_tgt_len_plus_1:
-        # invalid lengths: the lattice is outside the tensors
-        tl.store(loss_batch_out_ptr + batch_i, float("nan"))
-        return
-
-    if src_len <= 0:
-        # no valid alignments for empty source: loss is infinite
-        tl.store(loss_batch_out_ptr + batch_i, float("inf"))
+    invalid = (src_len > max_src_len) | (tgt_len < 0) | (tgt_len >= max_tgt_len_plus_1)
+    if invalid | (src_len <= 0):
+        tl.store(loss_batch_out_ptr + batch_i, tl.where(invalid, float("nan"), float("inf")))
         return
 
     # Base offset for this batch element in [B, T, U+1] tensors
@@ -77,9 +73,13 @@ def _rnnt_fwd_kernel(
     # alpha[0, 0] = 0.0
     tl.store(alpha_out_ptr + batch_offset, 0.0)
 
-    num_diags = src_len + tgt_len
+    # The shape bounds the number of diagonals even when the lengths change on a CUDA graph replay.
+    num_diags = tl.minimum((src_len + tgt_len).to(tl.int32), DIAG_BOUND)
     offsets = tl.arange(0, BLOCK_SIZE).to(tl.int64)
 
+    alpha_diag = tl.where(offsets == 0, 0.0, NEG_INF).to(compute_dtype)
+    # The predecessor masks discard the wraparound lane.
+    shifted_offsets = (tl.arange(0, BLOCK_SIZE) + BLOCK_SIZE - 1) % BLOCK_SIZE
     for diag_i_i32 in tl.range(1, num_diags):
         diag_i = diag_i_i32.to(tl.int64)
         if PARALLELIZE_OVER_SRC:
@@ -94,14 +94,15 @@ def _rnnt_fwd_kernel(
         # Blank predecessor: alpha[t-1, u] + blank_logprobs[t-1, u] (valid when t > 0)
         blank_mask = mask & (src_offsets > 0)
         blank_pred_idx = batch_offset + (src_offsets - 1) * max_tgt_len_plus_1 + tgt_offsets
-        blank_alpha = tl.load(alpha_out_ptr + blank_pred_idx, mask=blank_mask, other=NEG_INF).to(compute_dtype)
+        shifted = tl.gather(alpha_diag, shifted_offsets, axis=0)
+        blank_alpha = shifted if PARALLELIZE_OVER_SRC else alpha_diag
         blank_lp = tl.load(blank_logprobs_ptr + blank_pred_idx, mask=blank_mask, other=0.0).to(compute_dtype)
         blank_score = tl.where(blank_mask, blank_alpha + blank_lp, NEG_INF)
 
         # Emit predecessor: alpha[t, u-1] + target_logprobs[t, u-1] (valid when u > 0)
         emit_mask = mask & (tgt_offsets > 0)
         emit_pred_idx = batch_offset + src_offsets * max_tgt_len_plus_1 + (tgt_offsets - 1)
-        emit_alpha = tl.load(alpha_out_ptr + emit_pred_idx, mask=emit_mask, other=NEG_INF).to(compute_dtype)
+        emit_alpha = alpha_diag if PARALLELIZE_OVER_SRC else shifted
         emit_lp = tl.load(target_logprobs_ptr + emit_pred_idx, mask=emit_mask, other=0.0).to(compute_dtype)
         emit_score = tl.where(emit_mask, emit_alpha + emit_lp, NEG_INF)
 
@@ -110,144 +111,15 @@ def _rnnt_fwd_kernel(
         # Store alpha values
         cur_idx = batch_offset + src_offsets * max_tgt_len_plus_1 + tgt_offsets
         tl.store(alpha_out_ptr + cur_idx, alpha_diag, mask=mask)
-        # Barrier needed: cross-warp store-load dependency between consecutive diagonals
-        tl.debug_barrier()
 
     # Loss = -(alpha[src_len-1, tgt_len] + blank_logprobs[src_len-1, tgt_len])
     final_idx = batch_offset + (src_len - 1) * max_tgt_len_plus_1 + tgt_len
-    final_alpha = tl.load(alpha_out_ptr + final_idx).to(compute_dtype)
+    final_offset = src_len - 1 if PARALLELIZE_OVER_SRC else tgt_len
+    final_alpha = tl.sum(tl.where(offsets == final_offset, alpha_diag, 0.0), 0)
     final_blank_lp = tl.load(blank_logprobs_ptr + final_idx).to(compute_dtype)
-    # NB: loss is infinite if there is no alignment with non-zero probability (the final state is unreachable)
+    # An unreachable final state has infinite loss and zero gradient.
     loss = -(final_alpha + final_blank_lp)
-    tl.store(loss_batch_out_ptr + batch_i, loss)
-
-
-@triton.jit(do_not_specialize=["max_src_len", "max_tgt_len_plus_1"])
-def _rnnt_bwd_kernel(
-    target_logprobs_ptr,
-    blank_logprobs_ptr,
-    alpha_ptr,
-    src_lengths_ptr,
-    tgt_lengths_ptr,
-    grad_rnnt_loss_ptr,
-    target_logprobs_grad_out_ptr,
-    blank_logprobs_grad_out_ptr,
-    max_src_len,
-    max_tgt_len_plus_1,
-    BLOCK_SIZE: tl.constexpr,
-    PARALLELIZE_OVER_SRC: tl.constexpr,
-    USE_FP64: tl.constexpr,
-):
-    """
-    Backward kernel for RNN-T loss.
-
-    Calculations are performed in float32 or float64 based on USE_FP64.
-    Beta values are kept in a register tensor (beta_diag) instead of global memory.
-    On each diagonal, one successor is at the same offset (aligned — direct register access)
-    and the other is at offset+1 (shifted — accessed via tl.gather).
-    PARALLELIZE_OVER_SRC: if True, offsets enumerate src positions; if False, tgt positions.
-
-    The gradient is zero for utterances with invalid lengths or infinite loss (see the forward kernel).
-    """
-    batch_i = tl.program_id(axis=0).to(tl.int64)
-    compute_dtype = tl.float64 if USE_FP64 else tl.float32
-    NEG_INF = -float("inf")  # score for unreachable states
-
-    src_len = tl.load(src_lengths_ptr + batch_i).to(tl.int64)
-    tgt_len = tl.load(tgt_lengths_ptr + batch_i).to(tl.int64)
-    grad_rnnt_loss = tl.load(grad_rnnt_loss_ptr + batch_i).to(compute_dtype)
-    if grad_rnnt_loss == 0.0 or src_len <= 0:
-        # gradients are zero-initialized
-        return
-    if (src_len > max_src_len or tgt_len < 0) or tgt_len >= max_tgt_len_plus_1:
-        # invalid lengths: the lattice is outside the tensors (loss is NaN)
-        return
-
-    batch_offset = batch_i * max_src_len * max_tgt_len_plus_1
-
-    # Initialize beta[src_len-1, tgt_len] = blank_logprobs[src_len-1, tgt_len]
-    final_idx = batch_offset + (src_len - 1) * max_tgt_len_plus_1 + tgt_len
-    final_blank_lp = tl.load(blank_logprobs_ptr + final_idx).to(compute_dtype)
-
-    # log_like = alpha[src_len-1, tgt_len] + blank_logprobs[src_len-1, tgt_len]
-    final_alpha = tl.load(alpha_ptr + final_idx).to(compute_dtype)
-    log_like = final_alpha + final_blank_lp
-    if log_like == NEG_INF:
-        # no alignment with non-zero probability (loss is infinite)
-        return
-
-    # Gradient at final state: blank_grad[src_len-1, tgt_len] = -1.0
-    tl.store(blank_logprobs_grad_out_ptr + final_idx, -grad_rnnt_loss)
-
-    num_diags = src_len + tgt_len
-    offsets = tl.arange(0, BLOCK_SIZE).to(tl.int64)
-
-    # Initialize beta_diag for the final diagonal (only one valid position)
-    if PARALLELIZE_OVER_SRC:
-        init_pos = src_len - 1
-    else:
-        init_pos = tgt_len
-    beta_diag = tl.where(offsets == init_pos, final_blank_lp, NEG_INF).to(compute_dtype)
-
-    # Precompute shifted gather index: (offsets+1) % BLOCK_SIZE
-    # Wraparound at BLOCK_SIZE is always masked out by blank_mask/emit_mask
-    shifted_offsets = (offsets + 1) % BLOCK_SIZE
-
-    # Reverse diagonal loop: d from (num_diags - 2) down to 0
-    for diag_rev_i_i32 in tl.range(0, num_diags - 1):
-        diag_i = num_diags - 2 - diag_rev_i_i32.to(tl.int64)
-        if PARALLELIZE_OVER_SRC:
-            src_offsets = offsets
-            tgt_offsets = diag_i - offsets
-        else:
-            tgt_offsets = offsets
-            src_offsets = diag_i - offsets
-        mask = (src_offsets >= 0) & (src_offsets < src_len) & (tgt_offsets >= 0) & (tgt_offsets <= tgt_len)
-
-        # Blank successor: beta[t+1, u] (valid when t+1 < src_len)
-        # When PARALLELIZE_OVER_SRC: (t+1,u) is at offset+1 on prev diagonal → shifted (gather)
-        # When not: (t+1,u) is at same offset on prev diagonal → aligned (direct)
-        blank_mask = mask & (src_offsets + 1 < src_len)
-        if PARALLELIZE_OVER_SRC:
-            blank_beta = beta_diag.gather(shifted_offsets, axis=0)
-        else:
-            blank_beta = beta_diag
-        cur_idx = batch_offset + src_offsets * max_tgt_len_plus_1 + tgt_offsets
-        blank_lp = tl.load(blank_logprobs_ptr + cur_idx, mask=blank_mask, other=0.0).to(compute_dtype)
-        blank_score = tl.where(blank_mask, blank_beta + blank_lp, NEG_INF)
-
-        # Emit successor: beta[t, u+1] (valid when u+1 <= tgt_len)
-        # When PARALLELIZE_OVER_SRC: (t,u+1) is at same offset on prev diagonal → aligned (direct)
-        # When not: (t,u+1) is at offset+1 on prev diagonal → shifted (gather)
-        emit_mask = mask & (tgt_offsets + 1 <= tgt_len)
-        if PARALLELIZE_OVER_SRC:
-            emit_beta = beta_diag
-        else:
-            emit_beta = beta_diag.gather(shifted_offsets, axis=0)
-        emit_lp = tl.load(target_logprobs_ptr + cur_idx, mask=emit_mask, other=0.0).to(compute_dtype)
-        emit_score = tl.where(emit_mask, emit_beta + emit_lp, NEG_INF)
-
-        beta_diag = tl.where(mask, log_add_exp(blank_score, emit_score), NEG_INF)
-
-        # Fused gradient computation
-        # blank_grad[t, u] = -exp(alpha[t, u] + beta[t+1, u] + blank_logprobs[t, u] - log_like)
-        alpha_val = tl.load(alpha_ptr + cur_idx, mask=mask, other=NEG_INF).to(compute_dtype)
-        blank_grad = tl.where(
-            blank_mask,
-            -tl.exp(alpha_val + blank_beta + blank_lp - log_like) * grad_rnnt_loss,
-            0.0,
-        )
-        tl.store(blank_logprobs_grad_out_ptr + cur_idx, blank_grad, mask=mask)
-
-        # target_grad[t, u] = -exp(alpha[t, u] + beta[t, u+1] + target_logprobs[t, u] - log_like)
-        target_grad = tl.where(
-            emit_mask,
-            -tl.exp(alpha_val + emit_beta + emit_lp - log_like) * grad_rnnt_loss,
-            0.0,
-        )
-        tl.store(target_logprobs_grad_out_ptr + cur_idx, target_grad, mask=mask)
-        # Barrier needed: cross-warp gather dependency between consecutive diagonals
-        tl.debug_barrier()
+    tl.store(loss_batch_out_ptr + batch_i, tl.where(loss == float("inf"), float("inf"), loss))
 
 
 class TritonRnntLossFunction(torch.autograd.Function):
@@ -497,7 +369,7 @@ def _rnnt_loss_fwd(
     float_dtype = torch.float64 if use_fp64 else torch.float32
     batch_size, src_max_length, tgt_max_length_plus_1 = target_logprobs.shape
 
-    # the kernel reads only alpha values that are written before, no need to initialize
+    # Only the valid part of each lattice is written.
     alpha = torch.empty(
         [batch_size, src_max_length, tgt_max_length_plus_1], dtype=float_dtype, device=target_logprobs.device
     )
@@ -516,6 +388,7 @@ def _rnnt_loss_fwd(
             BLOCK_SIZE=_get_diagonal_block_size(src_max_length, tgt_max_length_plus_1),
             PARALLELIZE_OVER_SRC=src_max_length <= tgt_max_length_plus_1,
             USE_FP64=use_fp64,
+            DIAG_BOUND=triton.next_power_of_2(src_max_length + tgt_max_length_plus_1),
         )
 
     # FastEmit regularization: loss = (1 + fastemit_lambda) * base_loss
@@ -537,29 +410,34 @@ def _rnnt_loss_bwd(
     Launch the backward kernel; returns the gradients for target and blank log-probs, both of size [B, T, U+1].
     `grad_rnnt_loss` is the (contiguous) upstream gradient of size [B] in the dtype of `alpha`.
     """
-    batch_size, src_max_length, tgt_max_length_plus_1 = target_logprobs.shape
-    target_logprobs_grad = torch.zeros(
-        [batch_size, src_max_length, tgt_max_length_plus_1], dtype=alpha.dtype, device=target_logprobs.device
-    )
-    blank_logprobs_grad = torch.zeros(
-        [batch_size, src_max_length, tgt_max_length_plus_1], dtype=alpha.dtype, device=target_logprobs.device
-    )
+    import vtc
 
+    batch_size, src_max_length, tgt_max_length_plus_1 = target_logprobs.shape
+    target_logprobs_grad = torch.zeros_like(alpha)
+    blank_logprobs_grad = torch.zeros_like(alpha)
+    if not alpha.numel():
+        return target_logprobs_grad, blank_logprobs_grad
+    reverse = vtc.autodiff(
+        _rnnt_fwd_kernel,
+        fast_math=True,
+        strong_zero=True,
+        zeroed_grad_args=("target_logprobs_ptr", "blank_logprobs_ptr"),
+        saved_output_args=("alpha_out_ptr",),
+    )
     with cuda_device_guard(target_logprobs):
-        _rnnt_bwd_kernel[(batch_size,)](
-            target_logprobs_ptr=target_logprobs,
-            blank_logprobs_ptr=blank_logprobs,
-            alpha_ptr=alpha,
-            src_lengths_ptr=src_lengths,
-            tgt_lengths_ptr=tgt_lengths,
-            grad_rnnt_loss_ptr=grad_rnnt_loss,
-            target_logprobs_grad_out_ptr=target_logprobs_grad,
-            blank_logprobs_grad_out_ptr=blank_logprobs_grad,
+        reverse[(batch_size,)](
+            target_logprobs_ptr=vtc.Duplicated(target_logprobs.to(alpha.dtype), target_logprobs_grad),
+            blank_logprobs_ptr=vtc.Duplicated(blank_logprobs.to(alpha.dtype), blank_logprobs_grad),
+            src_lengths_ptr=vtc.Const(src_lengths),
+            tgt_lengths_ptr=vtc.Const(tgt_lengths),
+            alpha_out_ptr=vtc.Const(alpha),
+            loss_batch_out_ptr=vtc.DuplicatedNoNeed.from_seed(grad_rnnt_loss),
             max_src_len=src_max_length,
             max_tgt_len_plus_1=tgt_max_length_plus_1,
             BLOCK_SIZE=_get_diagonal_block_size(src_max_length, tgt_max_length_plus_1),
             PARALLELIZE_OVER_SRC=src_max_length <= tgt_max_length_plus_1,
             USE_FP64=alpha.dtype == torch.float64,
+            DIAG_BOUND=triton.next_power_of_2(src_max_length + tgt_max_length_plus_1),
         )
 
     # FastEmit: scale emit (target) gradients by (1 + fastemit_lambda), blank unchanged

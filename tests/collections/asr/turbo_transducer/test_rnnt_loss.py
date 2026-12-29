@@ -167,6 +167,40 @@ class TestTurboRnntLoss:
         assert np.allclose(loss, expected_loss, rtol=1e-5)
         assert np.allclose(grad, expected_grad, atol=1e-4)
 
+    @pytest.mark.parametrize("batch,time", [(0, 4), (2, 0)])
+    def test_empty_arc_storage(self, batch, time):
+        from nemo.collections.asr.parts.turbo_transducer.rnnt_loss_triton import rnnt_loss_from_logprobs_triton
+
+        arcs = [torch.empty(batch, time, 2, device="cuda", requires_grad=True) for _ in range(2)]
+        src = torch.full((batch,), time, device="cuda", dtype=torch.long)
+        tgt = torch.ones_like(src)
+        losses = rnnt_loss_from_logprobs_triton(*arcs, src, tgt)
+        assert losses.shape == (batch,)
+        assert torch.isposinf(losses).all()
+        for grad in torch.autograd.grad(losses.sum(), arcs):
+            assert grad.shape == arcs[0].shape
+            assert grad.numel() == 0
+
+    @pytest.mark.parametrize("time,steps", [(65, 66), (66, 65)])
+    def test_multi_warp_diagonal_pullback(self, time, steps):
+        """A predecessor can belong to another warp. Both arc gradients must survive repeated backward calls."""
+        from nemo.collections.asr.parts.turbo_transducer.rnnt_loss_triton import rnnt_loss_from_logprobs_triton
+
+        torch.manual_seed(42)
+        scores = [torch.randn(2, time, steps, device="cuda").requires_grad_() for _ in range(2)]
+        lengths = torch.tensor([time, 3], device="cuda"), torch.tensor([steps - 1, 0], device="cuda")
+        loss = rnnt_loss_from_logprobs_triton(*scores, *lengths)
+        seed = torch.tensor([0.8, -1.3], device="cuda")
+        for _ in range(3):
+            target, blank = torch.autograd.grad(loss, scores, seed, retain_graph=True)
+            # Every path has one blank at each time and one emission of each target.
+            for batch, (t, u) in enumerate(((time, steps - 1), (3, 0))):
+                torch.testing.assert_close(blank[batch].sum(-1)[:t], -seed[batch].expand(t), atol=1e-5, rtol=1e-5)
+                torch.testing.assert_close(target[batch].sum(0)[:u], -seed[batch].expand(u), atol=1e-5, rtol=1e-5)
+                assert torch.count_nonzero(blank[batch, t:]) == torch.count_nonzero(target[batch, :, u:]) == 0
+        zero = torch.autograd.grad(loss, scores, torch.zeros_like(seed))
+        assert all(torch.count_nonzero(grad) == 0 for grad in zero)
+
     def test_bfloat16_matches_float32(self):
         """For bfloat16 input, computations are performed in float32, gradient is returned in bfloat16."""
         torch.manual_seed(2)
