@@ -15,6 +15,7 @@
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from nemo.collections.asr.parts.turbo_transducer.utils_triton import cuda_device_guard
 
@@ -39,8 +40,6 @@ def _kl_div_fwd_kernel(
     BLOCK_SIZE: tl.constexpr,
     USE_FP64: tl.constexpr,
     SYMMETRIC: tl.constexpr,
-    teacher_target_ptr=None,
-    student_target_ptr=None,
 ):
     """
     Forward kernel for KL divergence loss.
@@ -70,13 +69,9 @@ def _kl_div_fwd_kernel(
     teacher_softmax = tl.exp(teacher_log_softmax)
 
     if SYMMETRIC:
-        # Each direction uses a detached target, as in kl_loss_torch. Only reverse needs the passive aliases.
-        if teacher_target_ptr is not None:
-            teacher_softmax = tl.exp(_log_softmax(teacher_target_ptr, offsets, mask, compute_dtype))
-            student_softmax = tl.exp(_log_softmax(student_target_ptr, offsets, mask, compute_dtype))
-        else:
-            student_softmax = tl.exp(student_log_softmax)
-        prob_diff = teacher_softmax - student_softmax
+        # Each direction holds its target distribution fixed, as in kl_loss_torch.
+        student_softmax = tl.exp(student_log_softmax)
+        prob_diff = vtc.stop_gradient(teacher_softmax - student_softmax)
         log_prob_diff = teacher_log_softmax - student_log_softmax
         kl_per_vocab = prob_diff * log_prob_diff
         kl_loss_value = 0.5 * tl.sum(tl.where(mask, kl_per_vocab, 0.0), axis=0)
@@ -90,8 +85,6 @@ def _kl_div_fwd_kernel(
 
 def _kl_div_backward(teacher, student, mask, seed, symmetric, *, gradients=None):
     """Accumulate into the joint logits gradient, or return fresh gradients for the standalone loss."""
-    import vtc
-
     if gradients is None:
         d_teacher = torch.zeros_like(teacher) if symmetric else None
         d_student = torch.zeros_like(student)
@@ -116,8 +109,6 @@ def _kl_div_backward(teacher, student, mask, seed, symmetric, *, gradients=None)
             BLOCK_SIZE=triton.next_power_of_2(vocab),
             USE_FP64=teacher.dtype == torch.float64,
             SYMMETRIC=symmetric,
-            teacher_target_ptr=vtc.Const(teacher) if symmetric else None,
-            student_target_ptr=vtc.Const(student) if symmetric else None,
         )
     return d_teacher, d_student
 
