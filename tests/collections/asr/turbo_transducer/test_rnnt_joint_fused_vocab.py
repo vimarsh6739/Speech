@@ -148,6 +148,26 @@ class TestFusedVocabJoint:
         )
         assert all(leaf.grad.dtype == torch.float32 for leaf in leaves)
 
+    @pytest.mark.parametrize("backward_mode", BACKWARD_MODES)
+    def test_repeated_pullbacks_with_independent_seeds(self, backward_mode, monkeypatch):
+        """Check zeroing, noncontiguous incoming gradients and a partial final chunk."""
+        _use_min_chunk_size(monkeypatch)
+        inputs = make_joint_inputs()
+        leaves, ref = inputs.leaves(), inputs.leaves(torch.float64)
+        before = [leaf.detach().clone() for leaf in leaves]
+        scores = rnnt_joint_fused_vocab(**inputs.kernel_kwargs(leaves), backward_mode=backward_mode, **FULL_PRECISION)
+        expected = reference_outputs(inputs, ref)
+        zero = torch.zeros_like(scores[0])
+        seeds = [seed.transpose(1, 2).contiguous().transpose(1, 2) for seed in inputs.random_grads()]
+        original = [seed.clone() for seed in seeds]
+        for incoming in [(seeds[0], zero), (zero, seeds[1]), (zero, zero), tuple(seeds)]:
+            actual = torch.autograd.grad(scores, leaves, incoming, retain_graph=True)
+            grads = torch.autograd.grad(expected, ref, [x.double() for x in incoming], retain_graph=True)
+            assert_close_to_reference(actual, grads, FULL_PRECISION_TOLERANCE, GRAD_NAMES)
+            if all(x is zero for x in incoming):
+                assert all(torch.count_nonzero(g) == 0 for g in actual)
+        assert all(torch.equal(a, b) for a, b in zip(leaves + seeds, before + original, strict=True))
+
     @pytest.mark.parametrize(
         "param_dtype,kernel_kwargs,weight_matmul_dtype,tolerances,uses_bf16_atomics", MIXED_PRECISION_SETTINGS
     )
