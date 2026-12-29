@@ -116,6 +116,26 @@ class TestPackedDepthwiseConvKernel:
         _compare(kernel, reference, dtype=dtype)
 
     @pytest.mark.unit
+    def test_repeated_pullbacks_across_row_blocks(self):
+        """In FP32, changes in reduction order show up even when the nearest BF16 values are identical."""
+        torch.manual_seed(57)
+        lens = [3 * kernel_module.BLOCK_R + 5, 0, 2 * kernel_module.BLOCK_R + 1]
+        lengths, starts = _lengths_starts(lens)
+        leaves = _inputs(lens, 44, 5, has_bias=True, dtype=torch.float32)
+        output = kernel_module.packed_depthwise_conv1d(*leaves, starts, lengths, pad_left=2)
+        seed = torch.randn_like(output)
+        before = seed.clone()
+        first = torch.autograd.grad(output, leaves, seed, retain_graph=True)
+        for incoming in (torch.zeros_like(seed), seed, seed):
+            grads = torch.autograd.grad(output, leaves, incoming, retain_graph=True)
+            for grad, ref in zip(grads, first, strict=True):
+                if incoming is seed:
+                    assert torch.equal(grad, ref)
+                else:
+                    assert torch.count_nonzero(grad) == 0
+        assert torch.equal(seed, before)
+
+    @pytest.mark.unit
     def test_matches_padded_conv1d_at_a_production_batch(self):
         """Many utterances of unequal length over 1,024 channels with 32 taps in bfloat16, about 20,000 frames."""
         torch.manual_seed(1)

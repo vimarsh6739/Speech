@@ -22,7 +22,9 @@ and rows outside every utterance are neither read nor written.
 They follow the register-window depthwise kernels of rwth-i6/returnn (``returnn/triton/depthwise_conv.py``).
 
 The cost follows the rows of the batch, not the longest utterance.
-The filter and bias gradients are deterministic,
+The VTC reverse uses a private parameter tile per row block and distinct
+copies of the input for overlapping windows. These copies are temporary
+broadcasts in backward. The filter and bias gradients are deterministic,
 and the kernels follow new contents, starts and lengths on a CUDA-graph replay.
 """
 
@@ -43,8 +45,6 @@ PACKED_DEPTHWISE_CONV_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 BLOCK_R = 32
 BLOCK_C = 256
 NUM_WARPS = 4
-# row splits of the filter gradient; its (split, tap, channel) float32 scratch is summed afterwards
-FILTER_GRAD_SPLITS = 128
 
 
 @triton.jit
@@ -58,13 +58,12 @@ def _window_row(
     pad,
     n_chan,
     j: tl.constexpr,
-    FLIP: tl.constexpr,
     BLOCK_R: tl.constexpr,
     KW: tl.constexpr,
 ):
     """Load window row ``j`` once (the utterance's input row ``t0 + j - pad``, zero outside ``[0, length)``)
     and add it to the accumulators of the output rows ``i`` it serves,
-    through tap ``j - i`` (``KW - 1 - (j - i)`` with FLIP).
+    through tap ``j - i``.
     The static index arithmetic stays inline: Triton binds a constexpr name once."""
     t_in = t0 + j - pad
     x = tl.load(in_base + t_in.to(tl.int64) * n_chan, mask=c_mask & (t_in >= 0) & (t_in < length), other=0.0)
@@ -72,7 +71,7 @@ def _window_row(
     for i in tl.static_range(BLOCK_R):
         if j - i >= 0:
             if j - i < KW:
-                acc = acc[:i] + (acc[i] + x * taps[(KW - 1 - (j - i)) if FLIP else (j - i)],) + acc[i + 1 :]
+                acc = acc[:i] + (acc[i] + x * taps[j - i],) + acc[i + 1 :]
     return acc
 
 
@@ -88,14 +87,15 @@ def _window_kernel(
     n_chan,
     pad,
     Out,
-    FLIP: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     BLOCK_R: tl.constexpr,
     BLOCK_C: tl.constexpr,
     KW: tl.constexpr,
+    input_rows=None,
+    COPIES: tl.constexpr = 1,
 ):
     """out[r, c] = bias[c] + sum_k taps[k, c] * in[r + k - pad, c] over the rows of one utterance
-    (with FLIP: out[r, c] = sum_k taps[k, c] * in[r - k + (KW - 1 - pad), c]); ``Taps`` is the filter as (tap, channel).
+    with ``Taps`` laid out as (tap, channel).
 
     A program owns one row block of one utterance (``CuBlocks``: the cumulative row-block counts)
     and masks its loads and stores to the rows of that utterance, so nothing crosses a boundary."""
@@ -116,6 +116,13 @@ def _window_kernel(
         start = tl.load(Starts + b)
         offs_c = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
         c_mask = offs_c < n_chan
+        # For differentiation, broadcast the parameters by row block. Assign
+        # overlapping input windows to distinct copies in round-robin order.
+        if input_rows is not None:
+            Taps = Taps + pid.to(tl.int64) * KW * n_chan
+            if HAS_BIAS:
+                Bias = Bias + pid.to(tl.int64) * n_chan
+            In = In + (pid % COPIES).to(tl.int64) * input_rows * n_chan
         taps = ()
         for k in tl.static_range(KW):
             taps = taps + (tl.load(Taps + k * n_chan + offs_c, mask=c_mask, other=0.0).to(tl.float32),)
@@ -133,8 +140,7 @@ def _window_kernel(
                 length,
                 pad,
                 n_chan,
-                j=(BLOCK_R + KW - 2 - jj) if FLIP else jj,
-                FLIP=FLIP,
+                j=jj,
                 BLOCK_R=BLOCK_R,
                 KW=KW,
             )
@@ -146,103 +152,6 @@ def _window_kernel(
             tl.store(
                 Out + base + (t0 + i).to(tl.int64) * n_chan, v.to(Out.dtype.element_ty), mask=c_mask & (i < n_valid)
             )
-
-
-@triton.jit
-def _filter_row(
-    acc,
-    gs,
-    x_base,
-    c_mask,
-    t0,
-    length,
-    pad_left,
-    n_chan,
-    j: tl.constexpr,
-    BLOCK_R: tl.constexpr,
-    KW: tl.constexpr,
-):
-    """Load window row ``j`` of a block of :func:`_filter_grad_kernel` once
-    (the utterance's input row ``t0 + j - pad_left``, zero outside ``[0, length)``)
-    and add its products with the block's output gradient rows to the accumulators of the taps it serves."""
-    t_in = t0 + j - pad_left
-    x = tl.load(x_base + t_in.to(tl.int64) * n_chan, mask=c_mask & (t_in >= 0) & (t_in < length), other=0.0)
-    x = x.to(tl.float32)
-    for i in tl.static_range(BLOCK_R):
-        if j - i >= 0:
-            if j - i < KW:
-                acc = acc[: j - i] + (acc[j - i] + gs[i] * x,) + acc[j - i + 1 :]
-    return acc
-
-
-@triton.jit
-def _filter_grad_kernel(
-    X,
-    DOut,
-    Starts,
-    Lens,
-    n_rows,
-    n_batch,
-    n_chan,
-    pad_left,
-    rows_per_prog,
-    Partial,
-    HAS_BIAS: tl.constexpr,
-    BLOCK_R: tl.constexpr,
-    BLOCK_C: tl.constexpr,
-    KW: tl.constexpr,
-    KW_P: tl.constexpr,
-):
-    """Partial[s, k, c] = sum over the rows r of split s of d_out[r, c] * x[r + k - pad_left, c],
-    the tap row inside the utterance of r, plus the d_out row sum as tap KW for the bias.
-
-    Needs the utterances in row order, an empty one before the utterance that shares its start.
-    Rows outside every utterance add nothing, and the fixed row splits make the sums deterministic."""
-    pid_s = tl.program_id(0)
-    offs_c = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
-    c_mask = offs_c < n_chan
-    acc = (tl.zeros((BLOCK_C,), dtype=tl.float32),) * KW_P
-    row_start = pid_s * rows_per_prog
-    row_end = tl.minimum(row_start + rows_per_prog, n_rows)
-    lo_b = tl.zeros_like(row_start)
-    hi_b = lo_b + n_batch
-    while lo_b + 1 < hi_b:
-        mid = (lo_b + hi_b) // 2
-        if tl.load(Starts + mid) <= row_start:
-            lo_b = mid
-        else:
-            hi_b = mid
-    b = lo_b
-    start = tl.load(Starts + b)
-    end = start + tl.load(Lens + b)
-    r0 = row_start
-    while r0 < row_end:
-        while (r0 >= end) & (b + 1 < n_batch):
-            b += 1
-            start = tl.load(Starts + b)
-            end = start + tl.load(Lens + b)
-        # a block past the last utterance's end loads zeros and consumes the rest of the split
-        content = r0 < end
-        n_valid = tl.where(content, tl.minimum(tl.minimum(BLOCK_R, end - r0), row_end - r0), row_end - r0)
-        t0 = r0 - start
-        length = end - start
-        base = start.to(tl.int64) * n_chan + offs_c
-        g_mask = c_mask & content
-        gs = ()
-        for i in tl.static_range(BLOCK_R):
-            # a row before the utterance's start (a gap in front of it) lies outside every utterance
-            g_row = g_mask & (i < n_valid) & (t0 + i >= 0)
-            g = tl.load(DOut + base + (t0 + i).to(tl.int64) * n_chan, mask=g_row, other=0.0)
-            gs = gs + (g.to(tl.float32),)
-        for j in tl.static_range(BLOCK_R + KW - 1):
-            acc = _filter_row(acc, gs, X + base, c_mask, t0, length, pad_left, n_chan, j=j, BLOCK_R=BLOCK_R, KW=KW)
-        if HAS_BIAS:
-            for i in tl.static_range(BLOCK_R):
-                acc = acc[:KW] + (acc[KW] + gs[i],)
-        r0 += n_valid
-    p_base = Partial + pid_s.to(tl.int64) * KW_P * n_chan + offs_c
-    for k in tl.static_range(KW_P):
-        tl.store(p_base + k * n_chan, acc[k], mask=c_mask)
 
 
 def _row_blocks(seq_lens: Tensor, n_rows: int) -> tuple[Tensor, int]:
@@ -272,7 +181,6 @@ def _forward(x, weight, bias, seq_starts, seq_lens, pad_left: int) -> Tensor:
             n_chan,
             pad_left,
             out,
-            FLIP=False,
             HAS_BIAS=bias is not None,
             BLOCK_R=BLOCK_R,
             BLOCK_C=BLOCK_C,
@@ -283,59 +191,55 @@ def _forward(x, weight, bias, seq_starts, seq_lens, pad_left: int) -> Tensor:
 
 
 def _backward(x, weight, d_out, seq_starts, seq_lens, pad_left: int, has_bias: bool):
-    """Launch the input-gradient window kernel and the filter-gradient kernel.
+    """Differentiate the forward windows with disjoint contributions and a fixed-order reduction."""
+    import vtc
 
-    Returns:
-        the input gradient (rows outside every utterance are zero) and the float32 sums ``(K + has_bias, C)``
-        the filter gradient (the first ``K`` rows, as (tap, channel)) and the bias gradient (row ``K``) are read from.
-    """
     n_rows, n_chan = x.shape
     width = weight.shape[1]
-    taps = weight.t().contiguous()
-    dx = torch.zeros_like(x)
     cu_blocks, n_programs = _row_blocks(seq_lens, n_rows)
     grid = (n_programs, triton.cdiv(n_chan, BLOCK_C))
-    rows_per_prog = max(triton.cdiv(n_rows, FILTER_GRAD_SPLITS), 1)
-    n_splits = max(triton.cdiv(n_rows, rows_per_prog), 1)
-    partial = torch.empty((n_splits, width + int(has_bias), n_chan), dtype=torch.float32, device=x.device)
+
+    # A program reads BLOCK_R + width - 1 successive rows. Windows separated
+    # by at least this many rows never overlap. The per-utterance masks take
+    # care of transitions between utterances and any holes in the layout.
+    copies = triton.cdiv(BLOCK_R + width - 1, BLOCK_R)
+    rows = x.float().expand(copies, -1, -1).contiguous()
+    taps = weight.t().float().expand(n_programs, -1, -1).contiguous()
+    dx = torch.zeros_like(rows)
+    dtaps = torch.zeros_like(taps)
+    inputs = ("In", "Taps")
+    bias = None
+    if has_bias:
+        # The operation is affine in the bias, so its value is not saved by the custom op.
+        value = taps.new_zeros((n_programs, n_chan))
+        db = torch.zeros_like(value)
+        bias = vtc.Duplicated(value, db)
+        inputs += ("Bias",)
+    reverse = vtc.autodiff(_window_kernel, fast_math=True, zeroed_grad_args=inputs)
     with torch.cuda.device(x.device):
-        _window_kernel[grid](
-            d_out,
-            taps,
-            taps,
-            seq_starts,
-            seq_lens,
-            cu_blocks,
-            seq_lens.shape[0],
-            n_chan,
-            width - 1 - pad_left,
-            dx,
-            FLIP=True,
-            HAS_BIAS=False,
-            BLOCK_R=BLOCK_R,
-            BLOCK_C=BLOCK_C,
-            KW=width,
-            num_warps=NUM_WARPS,
-        )
-        _filter_grad_kernel[(n_splits, triton.cdiv(n_chan, BLOCK_C))](
-            x,
-            d_out,
-            seq_starts,
-            seq_lens,
-            n_rows,
+        reverse[grid](
+            vtc.Duplicated(rows, dx),
+            vtc.Duplicated(taps, dtaps),
+            bias,
+            vtc.Const(seq_starts),
+            vtc.Const(seq_lens),
+            vtc.Const(cu_blocks),
             seq_lens.shape[0],
             n_chan,
             pad_left,
-            rows_per_prog,
-            partial,
+            vtc.DuplicatedNoNeed.from_seed(d_out),
             HAS_BIAS=has_bias,
             BLOCK_R=BLOCK_R,
             BLOCK_C=BLOCK_C,
             KW=width,
-            KW_P=width + int(has_bias),
+            input_rows=n_rows,
+            COPIES=copies,
             num_warps=NUM_WARPS,
         )
-    return dx, partial.sum(dim=0)
+    summed = dtaps.sum(dim=0)
+    if has_bias:
+        summed = torch.cat((summed, db.sum(dim=0, keepdim=True)))
+    return dx.sum(dim=0).to(x.dtype), summed
 
 
 @torch.library.custom_op("nemo_asr::packed_depthwise_conv1d_fwd", mutates_args=(), device_types="cuda")
