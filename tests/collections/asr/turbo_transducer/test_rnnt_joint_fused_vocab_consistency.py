@@ -186,6 +186,29 @@ class TestFusedVocabJointWithConsistency:
         assert [leaf.grad.dtype for leaf in leaves] == [torch.bfloat16, param_dtype, param_dtype]
 
     @pytest.mark.parametrize("backward_mode", BACKWARD_MODES)
+    @pytest.mark.parametrize("symmetrical", [False, True])
+    def test_only_consistency_is_seeded(self, backward_mode, symmetrical, monkeypatch):
+        """Stop the KL target in each direction even when the scores receive no cotangent."""
+        _use_min_chunk_size(monkeypatch)
+        inputs = make_joint_inputs(double_batch=True)
+        leaves, ref = inputs.leaves(), inputs.leaves(torch.float64)
+        options = dict(consistency_symmetrical=symmetrical)
+        outputs = rnnt_joint_fused_vocab_with_consistency(
+            **inputs.kernel_kwargs(leaves), backward_mode=backward_mode, **FULL_PRECISION, **options
+        )
+        kl = reference_outputs(inputs, ref, **options)[2]
+        seed = inputs.random_grads(num_outputs=3)[2]
+        before = seed.clone()
+        grads = torch.autograd.grad(outputs.consistency_kl, leaves, seed, retain_graph=True)
+        expected = torch.autograd.grad(kl, ref, seed.double())
+        assert_close_to_reference(grads, expected, FULL_PRECISION_TOLERANCE, GRAD_NAMES)
+        if not symmetrical:
+            assert torch.count_nonzero(grads[0].chunk(2)[0]) == 0
+        zero = torch.autograd.grad(outputs.consistency_kl, leaves, torch.zeros_like(seed))
+        assert all(torch.count_nonzero(g) == 0 for g in zero)
+        assert torch.equal(before, seed)
+
+    @pytest.mark.parametrize("backward_mode", BACKWARD_MODES)
     def test_matches_kernel_without_consistency(self, backward_mode):
         """Without upstream gradient of the consistency loss: the same log-probs and gradients as without the loss"""
         inputs = make_joint_inputs(double_batch=True)

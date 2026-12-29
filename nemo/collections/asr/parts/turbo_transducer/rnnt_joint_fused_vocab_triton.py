@@ -1079,23 +1079,6 @@ def _load_lattice_rows(
 
 
 @triton.jit
-def _load_lattice_row_grads(
-    lattice_offsets,
-    output_blank_mask,
-    output_target_mask,
-    log_sum_exp_ptr,
-    grad_target_scores_ptr,
-    grad_blank_scores_ptr,
-    compute_dtype: tl.constexpr,
-):
-    """Load log-sum-exp (saved in forward) and upstream target/blank gradients for lattice rows"""
-    lse = tl.load(log_sum_exp_ptr + lattice_offsets, mask=output_blank_mask, other=0.0).to(compute_dtype)
-    grad_target = tl.load(grad_target_scores_ptr + lattice_offsets, mask=output_target_mask, other=0.0)
-    grad_blank = tl.load(grad_blank_scores_ptr + lattice_offsets, mask=output_blank_mask, other=0.0)
-    return lse, grad_target.to(compute_dtype), grad_blank.to(compute_dtype)
-
-
-@triton.jit
 def _get_lattice_offsets(row_offsets, row_mask, pruning_starts_ptr, max_tgt_len_plus_1, PRUNING_RANGE: tl.constexpr):
     if PRUNING_RANGE:
         frame_offsets = row_offsets // PRUNING_RANGE
