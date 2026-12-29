@@ -244,9 +244,52 @@ class TestPackedCTCLossKernel:
         target_lengths = lengths // 6
         targets = torch.randint(0, 1026, (6, int(target_lengths.max())), device="cuda")
         logits = torch.randn(6, 667, 1027, device="cuda")
-        # both kernels form the posteriors from alpha + beta + nll in float32, which at magnitude 1e3 carries 1e-4
+        # The FP32 beta recursion and the padded CUDA implementation share cancellation
+        # in alpha + beta + nll. Compare the gradient to the same CTC problem in FP64.
         criterion = CTCLoss(num_classes=1026, reduction="mean_batch")
-        self._compare(criterion, logits, lengths, targets, target_lengths, atol=1e-4, rtol=1e-4)
+        expected = criterion(
+            log_probs=logits.log_softmax(-1), targets=targets, input_lengths=lengths, target_lengths=target_lengths
+        )
+        flat = logits.detach().clone().requires_grad_()
+        actual = criterion.forward_packed(pack_encoder_output(flat.log_softmax(-1), lengths), targets, target_lengths)
+        torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-4)
+        dense = logits.double().requires_grad_()
+        reference = torch.nn.functional.ctc_loss(
+            dense.log_softmax(-1).transpose(0, 1), targets, lengths, target_lengths, blank=1026, reduction="none"
+        ).mean()
+        actual.backward()
+        reference.backward()
+        torch.testing.assert_close(flat.grad.double(), dense.grad, atol=1e-4, rtol=1e-4)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+    def test_packed_logit_gradient_with_gaps(self, dtype):
+        """Check both the path and partition terms, including classes absent from all targets."""
+        from nemo.collections.asr.parts.triton.ctc_loss import packed_ctc_loss
+
+        torch.manual_seed(42)
+        lengths = torch.tensor([7, 5, 2], device="cuda")
+        cu = torch.tensor([0, 8, 14, 16], device="cuda")
+        targets = torch.tensor([[1, 1, 3], [3, 4, 2], [1, 1, 0]], device="cuda")
+        nlabels = torch.tensor([3, 3, 2], device="cuda")
+        scores = torch.randn(17, 7, device="cuda").log_softmax(-1).to(dtype).requires_grad_()
+        seed = torch.tensor([0.75, -1.2, 0.2], device="cuda")
+        before = scores.detach().clone(), seed.clone()
+        loss = packed_ctc_loss(scores, cu, lengths, targets, nlabels, blank=0, zero_infinity=True)
+        dense = scores.detach().double().requires_grad_()
+        padded = torch.nn.utils.rnn.pad_sequence([dense[:7], dense[8:13], dense[14:16]])
+        ref = torch.nn.functional.ctc_loss(
+            padded, targets, lengths, nlabels, blank=0, zero_infinity=True, reduction="none"
+        )
+        torch.testing.assert_close(loss.double(), ref, atol=1e-5, rtol=1e-5)
+        (expected,) = torch.autograd.grad(ref, dense, seed.double())
+        for scale in [1.0, 0.0, 1.0]:
+            upstream = seed if scale else torch.zeros_like(seed)
+            (grad,) = torch.autograd.grad(loss, scores, upstream, retain_graph=True)
+            torch.testing.assert_close(grad, (expected * scale).to(dtype), atol=1e-5, rtol=1e-5)
+            assert torch.count_nonzero(grad[[7, 13, 14, 15, 16]]) == 0
+        torch.testing.assert_close(scores, before[0], atol=0, rtol=0)
+        torch.testing.assert_close(seed, before[1], atol=0, rtol=0)
 
     @pytest.mark.unit
     def test_float32_under_autocast(self):
