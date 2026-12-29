@@ -1506,6 +1506,25 @@ class TestPackedRelPosAttentionKernel:
         self._check(kernel, reference64, tolerance=tolerance, norm=True)
 
     @pytest.mark.unit
+    def test_ordered_reverse_keeps_cotangents_and_shared_gradients(self):
+        """Multiple query tiles contribute to each key and value. Check repeated VJPs and a zero seed."""
+        torch.manual_seed(53)
+        lengths = [137, 0, 33]
+        context = PackedAttentionContext.from_lengths(torch.tensor(lengths, device="cuda"))
+        leaves = _rel_pos_inputs(context, heads=2, head_dim=32, pos_scale=0.5)
+        out = kernel_module.packed_rel_pos_attention(*leaves, context.seq_starts, context.seq_lens, context.max_seqlen)
+        seed = torch.randn_like(out)
+        before = seed.clone()
+        grads = torch.autograd.grad(out, leaves, seed, retain_graph=True)
+        ref = self._reference(*leaves, _lengths_starts(lengths), lengths, 32**-0.5, seed)
+        self._check((out, grads), ref, tolerance=2e-5)
+        zero = torch.autograd.grad(out, leaves, torch.zeros_like(seed), retain_graph=True)
+        assert all(torch.count_nonzero(grad) == 0 for grad in zero)
+        again = torch.autograd.grad(out, leaves, seed)
+        assert all(torch.equal(a, b) for a, b in zip(grads, again, strict=True))
+        assert torch.equal(seed, before)
+
+    @pytest.mark.unit
     def test_tile_ladder_steps_down_where_the_shared_memory_ends(self, monkeypatch):
         """A configuration Triton refuses is skipped once per key and the next one runs; an exhausted ladder raises."""
         torch.manual_seed(12)

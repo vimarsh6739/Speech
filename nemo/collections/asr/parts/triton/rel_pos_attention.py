@@ -37,16 +37,14 @@ with the head mixed into the seed, so the backward recomputes the mask instead o
 The seed is a one-element device tensor read inside the kernels:
 drawn on the device for every call, so a CUDA-graph replay draws a fresh mask,
 or given by the caller for a reproducible run.
-The gradient of the position term is row-owned (every query row writes its own row), without atomics,
-so the backward is deterministic.
+The reverse is generated from the online softmax and the value contraction.
+It launches the query tiles in order so shared key and value gradients are
+accumulated deterministically. Heads and utterances remain parallel.
 
 One head dimension serves queries, keys, values and the position embedding, as in RETURNN's kernel
 (``returnn/torch/util/rel_pos_att_triton.py`` of https://github.com/rwth-i6/returnn), which this follows.
-The backward recomputes ``delta = sum_j p_ij dp_ij`` in a pass of its own
-instead of the flash-attention shortcut ``rowsum(out * d_out)``, which holds only for an exactly accumulated ``out``;
-with bf16 storage the shortcut's rounding error enters the position-term gradient as a per-row bias.
 
-The tiles of the four kernels are tuned on a GB300 (228 KB of shared memory per block).
+The tile ladders are inherited from the original kernels.
 A GPU with less shared memory refuses the first configuration at its first launch (Triton's ``OutOfResources``);
 the launch then steps down a ladder of smaller tiles, once per kernel, device, dtype and head width,
 so the kernels run on workstation and consumer GPUs as well, at a lower speed.
@@ -469,7 +467,14 @@ def _forward(
                 max_seqlen - 1,
                 max_seqlen,
             ),
-            dict(H=heads, D=head_dim, D_PAD=head_dim_block, DROPOUT=dropout_p > 0.0, FP32=q.dtype == torch.float32),
+            dict(
+                H=heads,
+                D=head_dim,
+                D_PAD=head_dim_block,
+                DROPOUT=dropout_p > 0.0,
+                FP32=q.dtype == torch.float32,
+                LENGTH_BOUND=triton.next_power_of_2(max_seqlen),
+            ),
         )
     return out, lse
 
@@ -489,8 +494,9 @@ def _backward(
     scale: float,
     d_position_term: Tensor,
 ) -> tuple[Tensor, Tensor, Tensor]:
-    total, heads, head_dim = q.shape
-    delta = torch.zeros((total, heads), dtype=torch.float32, device=q.device)
+    import vtc
+
+    _, heads, head_dim = q.shape
     dq = torch.zeros_like(q, dtype=torch.float32)
     dk = torch.zeros_like(k, dtype=torch.float32)
     dv = torch.zeros_like(v, dtype=torch.float32)
@@ -498,42 +504,47 @@ def _backward(
     if n_batch and max_seqlen:
         head_dim_block = _head_dim_block(head_dim)
         ladder = BACKWARD_TILES if head_dim_block <= 64 else BACKWARD_TILES_WIDE
-        common = dict(
-            H=heads, D=head_dim, D_PAD=head_dim_block, DROPOUT=dropout_p > 0.0, FP32=q.dtype == torch.float32
-        )
-        strides = (q.stride(0), q.stride(1), position_term.stride(0), position_term.stride(1))
-        inputs = (q, k, v, position_term, d_out, lse)
-        widths = (2 * max_seqlen - 1, max_seqlen - 1, max_seqlen)
-
-        def key(name):
-            return (name, q.device.index, q.dtype, head_dim_block)
-
-        def rows(block_m, block_n):
-            return n_batch * heads, triton.cdiv(max_seqlen, block_m)
-
-        def columns(block_m, block_n):
-            return n_batch * heads, triton.cdiv(max_seqlen, block_n)
-
-        bounds = (seq_starts, seq_lens, dropout_seed, dropout_p, scale, *strides)
-        _launch(_delta_kernel, ladder, q.device, key("delta"), rows, (*inputs, delta, *bounds, *widths), common)
-        _launch(_dkv_kernel, ladder, q.device, key("dkv"), columns, (*inputs, delta, dk, dv, *bounds, *widths), common)
+        # Every query tile contributes to the same K and V gradients. Issue
+        # the tiles in order and let VTC accumulate into the existing buffers.
+        # Replay rounded inputs in FP32. This keeps the softmax and its
+        # incoming cotangent in FP32 even if a value dot would overflow
+        # FP16 before the positional scaling. Lse is the passive forward output.
+        reverse = vtc.autodiff(_forward_kernel, fast_math=True, strong_zero=True, saved_output_args=("Lse",))
         _launch(
-            _dq_kernel,
+            reverse,
             ladder,
             q.device,
-            key("dq"),
-            rows,
+            ("reverse", q.device.index, q.dtype, head_dim_block),
+            lambda block_m, block_n: (n_batch * heads, triton.cdiv(max_seqlen, block_m)),
             (
-                *inputs,
-                delta,
-                dq,
-                d_position_term,
-                *bounds,
-                d_position_term.stride(0),
-                d_position_term.stride(1),
-                *widths,
+                vtc.Duplicated(q.float(), dq),
+                vtc.Duplicated(k.float(), dk),
+                vtc.Duplicated(v.float(), dv),
+                vtc.Duplicated(position_term.float(), d_position_term),
+                vtc.DuplicatedNoNeed.from_seed(d_out.float()),
+                vtc.Const(lse),
+                vtc.Const(seq_starts),
+                vtc.Const(seq_lens),
+                vtc.Const(dropout_seed),
+                dropout_p,
+                scale,
+                q.stride(0),
+                q.stride(1),
+                position_term.stride(0),
+                position_term.stride(1),
+                2 * max_seqlen - 1,
+                max_seqlen - 1,
+                max_seqlen,
             ),
-            common,
+            dict(
+                H=heads,
+                D=head_dim,
+                D_PAD=head_dim_block,
+                DROPOUT=dropout_p > 0.0,
+                FP32=True,
+                LENGTH_BOUND=triton.next_power_of_2(max_seqlen),
+            ),
+            ordered=True,
         )
     return dq, dk, dv
 
@@ -554,6 +565,8 @@ def _launch(
     grid: Callable[[int, int], tuple[int, int]],
     args: tuple,
     constexprs: dict[str, object],
+    *,
+    ordered: bool = False,
 ) -> None:
     """Launch ``kernel`` on ``device`` with the first entry of ``ladder`` that its shared memory takes.
 
@@ -565,12 +578,21 @@ def _launch(
     error = None
     for index in range(_tiles_in_use.get(key, 0), len(ladder)):
         block_m, block_n, num_warps, num_stages = ladder[index]
+        launched = False
         try:
             with torch.cuda.device(device):
-                kernel[grid(block_m, block_n)](
-                    *args, BLOCK_M=block_m, BLOCK_N=block_n, num_warps=num_warps, num_stages=num_stages, **constexprs
-                )
+                shape = grid(block_m, block_n)
+                meta = dict(BLOCK_M=block_m, BLOCK_N=block_n, num_warps=num_warps, num_stages=num_stages, **constexprs)
+                if ordered:
+                    for tile in range(shape[1]):
+                        kernel[(shape[0], 1)](*args, query_block=tile, **meta)
+                        launched = True
+                else:
+                    kernel[shape](*args, **meta)
         except OutOfResources as exc:
+            if launched:
+                # Retrying after any accumulation would count that tile twice.
+                raise
             error = exc
             continue
         _tiles_in_use[key] = index
@@ -623,7 +645,7 @@ def _keep(dropout_seed, h, q_rows, offs_n, drop_stride, dropout_p):
     return tl.rand(tl.load(dropout_seed) + h * DROPOUT_HEAD_SEED_STRIDE, offsets) >= dropout_p
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["query_block"])
 def _forward_kernel(
     Q,
     K,
@@ -650,13 +672,16 @@ def _forward_kernel(
     BLOCK_N: tl.constexpr,
     DROPOUT: tl.constexpr,
     FP32: tl.constexpr,
+    LENGTH_BOUND: tl.constexpr,
+    query_block=None,
 ):
     pid_bh = tl.program_id(0)
-    pid_m = tl.program_id(1)
+    pid_m = tl.program_id(1) if query_block is None else query_block
     b = pid_bh // H
     h = pid_bh % H
     seq_start = tl.load(SeqStarts + b)
-    seq_len = tl.load(SeqLens + b)
+    # The validated capacity bounds loop scratch without reading the device lengths on the host.
+    seq_len = tl.minimum(tl.load(SeqLens + b).to(tl.int32), LENGTH_BOUND)
     if pid_m * BLOCK_M >= seq_len:
         return
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -692,223 +717,8 @@ def _forward_kernel(
         v_tile = _load_rows(V, k_rows, h, stride_qt, stride_qh, offs_d, n_mask, D, D_PAD)
         acc += _dot(p_use.to(v_tile.dtype), v_tile, FP32)
         m_i = m_new
+    # Masked query lanes have no scores. Keep the unused quotient finite in reverse.
+    l_i = tl.where(q_mask, l_i, 1.0)
     out = acc / l_i[:, None]
     _store_rows(Out, q_rows, h, stride_qt, stride_qh, offs_d, q_mask, out, D, D_PAD)
     tl.store(Lse + q_rows * H + h, m_i + tl.log(l_i), mask=q_mask)
-
-
-@triton.jit
-def _delta_kernel(
-    Q,
-    K,
-    V,
-    BD,
-    DO,
-    Lse,
-    Delta,
-    SeqStarts,
-    SeqLens,
-    Seed,
-    dropout_p,
-    scale,
-    stride_qt,
-    stride_qh,
-    stride_bt,
-    stride_bh,
-    R,
-    center,
-    drop_stride,
-    H: tl.constexpr,
-    D: tl.constexpr,
-    D_PAD: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    DROPOUT: tl.constexpr,
-    FP32: tl.constexpr,
-):
-    # delta_i = sum_j p_ij dp_ij from the recomputed weights, see the module docstring
-    pid_bh = tl.program_id(0)
-    pid_m = tl.program_id(1)
-    b = pid_bh // H
-    h = pid_bh % H
-    seq_start = tl.load(SeqStarts + b)
-    seq_len = tl.load(SeqLens + b)
-    if pid_m * BLOCK_M >= seq_len:
-        return
-    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    offs_d = tl.arange(0, D_PAD)
-    m_mask = offs_m < seq_len
-    q_rows = seq_start + offs_m
-    q = _load_rows(Q, q_rows, h, stride_qt, stride_qh, offs_d, m_mask, D, D_PAD)
-    do = _load_rows(DO, q_rows, h, stride_qt, stride_qh, offs_d, m_mask, D, D_PAD)
-    lse = tl.load(Lse + q_rows * H + h, mask=m_mask, other=0.0)
-    delta = tl.zeros([BLOCK_M], dtype=tl.float32)
-    for start_n in range(0, seq_len, BLOCK_N):
-        offs_n = start_n + tl.arange(0, BLOCK_N)
-        n_mask = offs_n < seq_len
-        k_rows = seq_start + offs_n
-        k = _load_rows(K, k_rows, h, stride_qt, stride_qh, offs_d, n_mask, D, D_PAD)
-        v = _load_rows(V, k_rows, h, stride_qt, stride_qh, offs_d, n_mask, D, D_PAD)
-        s = _dot(q, tl.trans(k), FP32) * scale
-        dp = _dot(do, tl.trans(v), FP32)
-        rel = center + offs_n[None, :] - offs_m[:, None]
-        valid = m_mask[:, None] & n_mask[None, :] & (rel >= 0) & (rel < R)
-        bd = tl.load(BD + _term_offsets(q_rows, h, rel, stride_bt, stride_bh), mask=valid, other=0.0)
-        s = tl.where(valid, s + bd, float("-inf"))
-        p = tl.exp(s - lse[:, None])
-        if DROPOUT:
-            keep = _keep(Seed, h, q_rows, offs_n, drop_stride, dropout_p)
-            dp = tl.where(keep, dp / (1.0 - dropout_p), 0.0)
-        delta += tl.sum(tl.where(valid, p * dp, 0.0), 1)
-    tl.store(Delta + q_rows * H + h, delta, mask=m_mask)
-
-
-@triton.jit
-def _dkv_kernel(
-    Q,
-    K,
-    V,
-    BD,
-    DO,
-    Lse,
-    Delta,
-    DK,
-    DV,
-    SeqStarts,
-    SeqLens,
-    Seed,
-    dropout_p,
-    scale,
-    stride_qt,
-    stride_qh,
-    stride_bt,
-    stride_bh,
-    R,
-    center,
-    drop_stride,
-    H: tl.constexpr,
-    D: tl.constexpr,
-    D_PAD: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    DROPOUT: tl.constexpr,
-    FP32: tl.constexpr,
-):
-    pid_bh = tl.program_id(0)
-    pid_n = tl.program_id(1)
-    b = pid_bh // H
-    h = pid_bh % H
-    seq_start = tl.load(SeqStarts + b)
-    seq_len = tl.load(SeqLens + b)
-    if pid_n * BLOCK_N >= seq_len:
-        return
-    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    offs_d = tl.arange(0, D_PAD)
-    n_mask = offs_n < seq_len
-    k_rows = seq_start + offs_n
-    k = _load_rows(K, k_rows, h, stride_qt, stride_qh, offs_d, n_mask, D, D_PAD)
-    v = _load_rows(V, k_rows, h, stride_qt, stride_qh, offs_d, n_mask, D, D_PAD)
-    dk = tl.zeros([BLOCK_N, D_PAD], dtype=tl.float32)
-    dv = tl.zeros([BLOCK_N, D_PAD], dtype=tl.float32)
-    for start_m in range(0, seq_len, BLOCK_M):
-        offs_m = start_m + tl.arange(0, BLOCK_M)
-        m_mask = offs_m < seq_len
-        q_rows = seq_start + offs_m
-        q = _load_rows(Q, q_rows, h, stride_qt, stride_qh, offs_d, m_mask, D, D_PAD)
-        do = _load_rows(DO, q_rows, h, stride_qt, stride_qh, offs_d, m_mask, D, D_PAD)
-        lse = tl.load(Lse + q_rows * H + h, mask=m_mask, other=0.0)
-        delta = tl.load(Delta + q_rows * H + h, mask=m_mask, other=0.0)
-        s = _dot(q, tl.trans(k), FP32) * scale
-        rel = center + offs_n[None, :] - offs_m[:, None]
-        valid = m_mask[:, None] & n_mask[None, :] & (rel >= 0) & (rel < R)
-        bd = tl.load(BD + _term_offsets(q_rows, h, rel, stride_bt, stride_bh), mask=valid, other=0.0)
-        s = tl.where(valid, s + bd, float("-inf"))
-        p = tl.exp(s - lse[:, None])
-        if DROPOUT:
-            keep = _keep(Seed, h, q_rows, offs_n, drop_stride, dropout_p)
-            p_use = tl.where(keep, p / (1.0 - dropout_p), 0.0)
-        else:
-            p_use = p
-        dv += _dot(tl.trans(p_use.to(do.dtype)), do, FP32)
-        dp = _dot(do, tl.trans(v), FP32)
-        if DROPOUT:
-            dp = tl.where(keep, dp / (1.0 - dropout_p), 0.0)
-        # the scale is folded into ds before the dot, as in the flash-attention backward;
-        # the scaled dot (dot(trans(ds), q) * scale) miscompiles on Blackwell in bf16 and fp16 (triton-lang/triton#12757)
-        ds = tl.where(valid, p * (dp - delta[:, None]) * scale, 0.0)
-        dk += _dot(tl.trans(ds.to(q.dtype)), q, FP32)
-    _store_rows(DK, k_rows, h, stride_qt, stride_qh, offs_d, n_mask, dk, D, D_PAD)
-    _store_rows(DV, k_rows, h, stride_qt, stride_qh, offs_d, n_mask, dv, D, D_PAD)
-
-
-@triton.jit
-def _dq_kernel(
-    Q,
-    K,
-    V,
-    BD,
-    DO,
-    Lse,
-    Delta,
-    DQ,
-    DBD,
-    SeqStarts,
-    SeqLens,
-    Seed,
-    dropout_p,
-    scale,
-    stride_qt,
-    stride_qh,
-    stride_bt,
-    stride_bh,
-    stride_dbt,
-    stride_dbh,
-    R,
-    center,
-    drop_stride,
-    H: tl.constexpr,
-    D: tl.constexpr,
-    D_PAD: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    DROPOUT: tl.constexpr,
-    FP32: tl.constexpr,
-):
-    pid_bh = tl.program_id(0)
-    pid_m = tl.program_id(1)
-    b = pid_bh // H
-    h = pid_bh % H
-    seq_start = tl.load(SeqStarts + b)
-    seq_len = tl.load(SeqLens + b)
-    if pid_m * BLOCK_M >= seq_len:
-        return
-    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    offs_d = tl.arange(0, D_PAD)
-    m_mask = offs_m < seq_len
-    q_rows = seq_start + offs_m
-    q = _load_rows(Q, q_rows, h, stride_qt, stride_qh, offs_d, m_mask, D, D_PAD)
-    do = _load_rows(DO, q_rows, h, stride_qt, stride_qh, offs_d, m_mask, D, D_PAD)
-    lse = tl.load(Lse + q_rows * H + h, mask=m_mask, other=0.0)
-    delta = tl.load(Delta + q_rows * H + h, mask=m_mask, other=0.0)
-    dq = tl.zeros([BLOCK_M, D_PAD], dtype=tl.float32)
-    for start_n in range(0, seq_len, BLOCK_N):
-        offs_n = start_n + tl.arange(0, BLOCK_N)
-        n_mask = offs_n < seq_len
-        k_rows = seq_start + offs_n
-        k = _load_rows(K, k_rows, h, stride_qt, stride_qh, offs_d, n_mask, D, D_PAD)
-        v = _load_rows(V, k_rows, h, stride_qt, stride_qh, offs_d, n_mask, D, D_PAD)
-        s = _dot(q, tl.trans(k), FP32) * scale
-        rel = center + offs_n[None, :] - offs_m[:, None]
-        valid = m_mask[:, None] & n_mask[None, :] & (rel >= 0) & (rel < R)
-        bd = tl.load(BD + _term_offsets(q_rows, h, rel, stride_bt, stride_bh), mask=valid, other=0.0)
-        s = tl.where(valid, s + bd, float("-inf"))
-        p = tl.exp(s - lse[:, None])
-        dp = _dot(do, tl.trans(v), FP32)
-        if DROPOUT:
-            keep = _keep(Seed, h, q_rows, offs_n, drop_stride, dropout_p)
-            dp = tl.where(keep, dp / (1.0 - dropout_p), 0.0)
-        ds = tl.where(valid, p * (dp - delta[:, None]), 0.0)
-        dq += _dot((ds * scale).to(k.dtype), k, FP32)
-        # the position-term gradient is ds itself, row-owned: every (i, j) of a row has its own entry
-        tl.store(DBD + _term_offsets(q_rows, h, rel, stride_dbt, stride_dbh), ds, mask=valid)
-    _store_rows(DQ, q_rows, h, stride_qt, stride_qh, offs_d, m_mask, dq, D, D_PAD)
