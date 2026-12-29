@@ -16,7 +16,7 @@ import torch
 import triton
 import triton.language as tl
 
-from nemo.collections.asr.parts.turbo_transducer.rnnt_consistency_triton import _kl_div_bwd_kernel, _kl_div_fwd_kernel
+from nemo.collections.asr.parts.turbo_transducer.rnnt_consistency_triton import _kl_div_backward, _kl_div_fwd_kernel
 from nemo.collections.asr.parts.turbo_transducer.types import TransducerLossInputs
 from nemo.collections.asr.parts.turbo_transducer.utils_triton import cuda_device_guard
 
@@ -335,8 +335,7 @@ class RnntLogProbsWithConsistency(torch.autograd.Function):
             gradient for logits, None for all other arguments for `forward`
         """
         (logits, targets, src_lengths, tgt_lengths, shifted_log_sum_exp, consistency_mask) = ctx.saved_tensors
-        batch_size, max_source_len, max_target_len_plus_1, num_labels = logits.shape
-        half_batch_size = batch_size // 2
+        half_batch_size = logits.shape[0] // 2
 
         # NB: the RNN-T part is computed first (it writes the whole gradient), the consistency part accumulates
         grad_logits = _rnnt_logprobs_bwd(
@@ -349,22 +348,14 @@ class RnntLogProbsWithConsistency(torch.autograd.Function):
             grad_target_scores=grad_target_scores,
             grad_blank_scores=grad_blank_scores,
         )
-        with cuda_device_guard(logits):
-            _kl_div_bwd_kernel[(half_batch_size, max_source_len, max_target_len_plus_1)](
-                teacher_logits_ptr=logits[:half_batch_size],
-                student_logits_ptr=logits[half_batch_size:],
-                grad_kl_loss_ptr=grad_consistency_kl.contiguous(),
-                mask_ptr=consistency_mask,
-                max_source_len=max_source_len,
-                max_target_len_plus_1=max_target_len_plus_1,
-                num_labels=num_labels,
-                teacher_grad_out_ptr=grad_logits[:half_batch_size],
-                student_grad_out_ptr=grad_logits[half_batch_size:],
-                BLOCK_SIZE=triton.next_power_of_2(num_labels),
-                USE_FP64=logits.dtype == torch.float64,
-                SYMMETRIC=ctx.consistency_symmetrical,
-                ACCUMULATE=True,
-            )
+        _kl_div_backward(
+            logits[:half_batch_size],
+            logits[half_batch_size:],
+            consistency_mask,
+            grad_consistency_kl,
+            ctx.consistency_symmetrical,
+            gradients=(grad_logits[:half_batch_size], grad_logits[half_batch_size:]),
+        )
         return grad_logits, None, None, None, None, None, None
 
 

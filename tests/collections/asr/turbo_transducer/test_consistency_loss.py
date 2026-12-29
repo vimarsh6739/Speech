@@ -208,6 +208,47 @@ class TestConsistencyLossTriton:
             # teacher is detached for non-symmetrical loss
             assert triton_teacher_grad is None and torch_teacher_grad is None
 
+    @pytest.mark.parametrize("shape", [(0, 3, 1, 5), (2, 0, 1, 5)])
+    @pytest.mark.parametrize("symmetrical", [True, False])
+    def test_empty_lattice_storage(self, shape, symmetrical):
+        teacher, student = (torch.empty(shape, device="cuda", requires_grad=True) for _ in range(2))
+        mask = torch.empty(shape[:-1], device="cuda", dtype=torch.bool)
+        kl = kl_loss_triton(teacher, student, mask, symmetrical)
+        assert kl.shape == mask.shape
+        kl.sum().backward()
+        assert student.grad.shape == student.shape
+        if symmetrical:
+            assert teacher.grad.shape == teacher.shape
+        else:
+            assert teacher.grad is None
+
+    @pytest.mark.parametrize("symmetrical", [True, False])
+    def test_masked_pullback_preserves_seeds(self, symmetrical):
+        """The target of each KL term is detached, including the reverse term of the symmetric loss."""
+        torch.manual_seed(12)
+        teacher, student, src, tgt = _random_inputs(2, 5, 3, 37, device="cuda")
+        mask = _get_mask(src, tgt, teacher.shape)
+        inputs = [x.requires_grad_() for x in (teacher, student)]
+        expected_inputs = [x.detach().double().requires_grad_() for x in inputs]
+        expected = rnnt_consistency.kl_loss_torch(*(x.log_softmax(-1) for x in expected_inputs), mask, symmetrical)
+        output = kl_loss_triton(teacher, student, mask, symmetrical)
+        torch.testing.assert_close(output.double(), expected, rtol=1e-5, atol=1e-6)
+        for seed in (torch.randn(2, 3, 5, device="cuda").transpose(1, 2), torch.zeros_like(output)):
+            original = seed.clone()
+            actual = torch.autograd.grad(output, inputs, seed, retain_graph=True, allow_unused=True)
+            reference = torch.autograd.grad(
+                expected, expected_inputs, seed.double(), retain_graph=True, allow_unused=True
+            )
+            torch.testing.assert_close(seed, original, rtol=0, atol=0)
+            for grad, ref in zip(actual, reference, strict=True):
+                if ref is None:
+                    assert grad is None
+                else:
+                    torch.testing.assert_close(grad.double(), ref, rtol=1e-5, atol=1e-6)
+                    assert torch.count_nonzero(grad[~mask]) == 0
+                    if not seed.any():
+                        assert torch.count_nonzero(grad) == 0
+
     @pytest.mark.parametrize("symmetrical", [True, False])
     def test_float64_gradcheck(self, symmetrical: bool):
         torch.manual_seed(1)

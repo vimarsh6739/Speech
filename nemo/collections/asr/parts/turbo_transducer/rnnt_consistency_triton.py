@@ -19,6 +19,13 @@ import triton.language as tl
 from nemo.collections.asr.parts.turbo_transducer.utils_triton import cuda_device_guard
 
 
+@triton.jit
+def _log_softmax(logits_ptr, offsets, mask, compute_dtype: tl.constexpr):
+    logits = tl.load(logits_ptr + offsets, mask=mask, other=-float("inf")).to(compute_dtype)
+    shifted = logits - tl.max(logits, axis=0)
+    return shifted - tl.log(tl.sum(tl.exp(shifted), axis=0))
+
+
 # Shape-dependent integer arguments are not specialized to avoid recompilation for each new batch shape
 @triton.jit(do_not_specialize=["max_source_len", "max_target_len_plus_1"])
 def _kl_div_fwd_kernel(
@@ -32,6 +39,8 @@ def _kl_div_fwd_kernel(
     BLOCK_SIZE: tl.constexpr,
     USE_FP64: tl.constexpr,
     SYMMETRIC: tl.constexpr,
+    teacher_target_ptr=None,
+    student_target_ptr=None,
 ):
     """
     Forward kernel for KL divergence loss.
@@ -54,29 +63,19 @@ def _kl_div_fwd_kernel(
 
     # calculate offset in [B, T, U+1, V] tensor
     idx_vocab_start = idx_no_vocab * num_labels
-    teacher_logits_ptr += idx_vocab_start
-    student_logits_ptr += idx_vocab_start
-    col_offsets = tl.arange(0, BLOCK_SIZE)
-    mask = col_offsets < num_labels
-    teacher_logits = tl.load(teacher_logits_ptr + col_offsets, mask=mask, other=-float("inf")).to(compute_dtype)
-    student_logits = tl.load(student_logits_ptr + col_offsets, mask=mask, other=-float("inf")).to(compute_dtype)
-
-    # stable log softmax calculation for teacher
-    teacher_logits_max = tl.max(teacher_logits, axis=0)
-    teacher_logits_minus_max = teacher_logits - teacher_logits_max
-    teacher_denominator = tl.log(tl.sum(tl.exp(teacher_logits_minus_max), axis=0))
-    teacher_log_softmax = teacher_logits_minus_max - teacher_denominator
+    offsets = idx_vocab_start + tl.arange(0, BLOCK_SIZE)
+    mask = tl.arange(0, BLOCK_SIZE) < num_labels
+    teacher_log_softmax = _log_softmax(teacher_logits_ptr, offsets, mask, compute_dtype)
+    student_log_softmax = _log_softmax(student_logits_ptr, offsets, mask, compute_dtype)
     teacher_softmax = tl.exp(teacher_log_softmax)
 
-    # stable log softmax calculation for student
-    student_logits_max = tl.max(student_logits, axis=0)
-    student_logits_minus_max = student_logits - student_logits_max
-    student_denominator = tl.log(tl.sum(tl.exp(student_logits_minus_max), axis=0))
-    student_log_softmax = student_logits_minus_max - student_denominator
-
     if SYMMETRIC:
-        # symmetric KL: 0.5 * sum((P - Q) * (log P - log Q))
-        student_softmax = tl.exp(student_log_softmax)
+        # Each direction uses a detached target, as in kl_loss_torch. Only reverse needs the passive aliases.
+        if teacher_target_ptr is not None:
+            teacher_softmax = tl.exp(_log_softmax(teacher_target_ptr, offsets, mask, compute_dtype))
+            student_softmax = tl.exp(_log_softmax(student_target_ptr, offsets, mask, compute_dtype))
+        else:
+            student_softmax = tl.exp(student_log_softmax)
         prob_diff = teacher_softmax - student_softmax
         log_prob_diff = teacher_log_softmax - student_log_softmax
         kl_per_vocab = prob_diff * log_prob_diff
@@ -89,88 +88,38 @@ def _kl_div_fwd_kernel(
     tl.store(kl_loss_out_ptr + idx_no_vocab, kl_loss_value)
 
 
-@triton.jit(do_not_specialize=["max_source_len", "max_target_len_plus_1"])
-def _kl_div_bwd_kernel(
-    teacher_logits_ptr,
-    student_logits_ptr,
-    grad_kl_loss_ptr,
-    mask_ptr,
-    max_source_len: int,
-    max_target_len_plus_1: int,
-    num_labels: int,  # vocab size (with blank)
-    teacher_grad_out_ptr,
-    student_grad_out_ptr,
-    BLOCK_SIZE: tl.constexpr,
-    USE_FP64: tl.constexpr,
-    SYMMETRIC: tl.constexpr,
-    ACCUMULATE: tl.constexpr,
-):
-    """
-    Backward kernel for KL divergence loss.
+def _kl_div_backward(teacher, student, mask, seed, symmetric, *, gradients=None):
+    """Accumulate into the joint logits gradient, or return fresh gradients for the standalone loss."""
+    import vtc
 
-    When ACCUMULATE is True, gradients are added to the values already stored in the output tensors
-    (used when the output buffer is shared with another loss); otherwise the values are overwritten,
-    including zeros for masked positions (the output buffers do not require initialization).
-    The teacher gradient is written only when SYMMETRIC is True.
-    """
-    batch_i = tl.program_id(axis=0).to(tl.int64)
-    source_i = tl.program_id(axis=1).to(tl.int64)
-    target_i = tl.program_id(axis=2).to(tl.int64)
-
-    idx_no_vocab = (batch_i * max_source_len + source_i) * max_target_len_plus_1 + target_i
-    # calculate offset in [B, T, U+1, V] tensor
-    idx_vocab_start = idx_no_vocab * num_labels
-    teacher_grad_out_ptr += idx_vocab_start
-    student_grad_out_ptr += idx_vocab_start
-    col_offsets = tl.arange(0, BLOCK_SIZE)
-    mask = col_offsets < num_labels
-
-    mask_value = tl.load(mask_ptr + idx_no_vocab)
-    if not mask_value:
-        if not ACCUMULATE:
-            zeros = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
-            tl.store(student_grad_out_ptr + col_offsets, zeros, mask=mask)
-            if SYMMETRIC:
-                tl.store(teacher_grad_out_ptr + col_offsets, zeros, mask=mask)
-        return
-
-    compute_dtype = tl.float64 if USE_FP64 else tl.float32
-
-    teacher_logits_ptr += idx_vocab_start
-    student_logits_ptr += idx_vocab_start
-    teacher_logits = tl.load(teacher_logits_ptr + col_offsets, mask=mask, other=-float("inf")).to(compute_dtype)
-    student_logits = tl.load(student_logits_ptr + col_offsets, mask=mask, other=-float("inf")).to(compute_dtype)
-
-    # stable log softmax calculation for teacher
-    teacher_logits_max = tl.max(teacher_logits, axis=0)
-    teacher_logits_minus_max = teacher_logits - teacher_logits_max
-    teacher_denominator = tl.log(tl.sum(tl.exp(teacher_logits_minus_max), axis=0))
-    teacher_softmax = tl.exp(teacher_logits_minus_max - teacher_denominator)
-
-    # stable log softmax calculation for student
-    student_logits_max = tl.max(student_logits, axis=0)
-    student_logits_minus_max = student_logits - student_logits_max
-    student_denominator = tl.log(tl.sum(tl.exp(student_logits_minus_max), axis=0))
-    student_softmax = tl.exp(student_logits_minus_max - student_denominator)
-
-    # compute gradient: (Q - P) where Q = student_softmax, P = teacher_softmax
-    prob_diff = student_softmax - teacher_softmax
-    upstream_grad = tl.load(grad_kl_loss_ptr + idx_no_vocab).to(compute_dtype)
-
-    if SYMMETRIC:
-        # symmetric: student_grad = 0.5 * upstream * (Q - P), teacher_grad = -student_grad
-        student_grad = 0.5 * upstream_grad * prob_diff
-        teacher_grad = -student_grad
-        if ACCUMULATE:
-            teacher_grad += tl.load(teacher_grad_out_ptr + col_offsets, mask=mask, other=0.0).to(compute_dtype)
-        tl.store(teacher_grad_out_ptr + col_offsets, teacher_grad, mask=mask)
+    if gradients is None:
+        d_teacher = torch.zeros_like(teacher) if symmetric else None
+        d_student = torch.zeros_like(student)
+        zeroed = ("teacher_logits_ptr", "student_logits_ptr") if symmetric else ("student_logits_ptr",)
     else:
-        # non-symmetric: student_grad = upstream * (Q - P), no teacher gradient
-        student_grad = upstream_grad * prob_diff
+        d_teacher, d_student = gradients
+        zeroed = ()
 
-    if ACCUMULATE:
-        student_grad += tl.load(student_grad_out_ptr + col_offsets, mask=mask, other=0.0).to(compute_dtype)
-    tl.store(student_grad_out_ptr + col_offsets, student_grad, mask=mask)
+    if not student.numel():
+        return d_teacher, d_student
+    reverse = vtc.autodiff(_kl_div_fwd_kernel, fast_math=True, zeroed_grad_args=zeroed)
+    batch, time, labels, vocab = teacher.shape
+    with cuda_device_guard(teacher):
+        reverse[(batch, time, labels)](
+            vtc.Duplicated(teacher, d_teacher) if symmetric else vtc.Const(teacher),
+            vtc.Duplicated(student, d_student),
+            vtc.Const(mask),
+            time,
+            labels,
+            vocab,
+            vtc.DuplicatedNoNeed.from_seed(seed.contiguous()),
+            BLOCK_SIZE=triton.next_power_of_2(vocab),
+            USE_FP64=teacher.dtype == torch.float64,
+            SYMMETRIC=symmetric,
+            teacher_target_ptr=vtc.Const(teacher) if symmetric else None,
+            student_target_ptr=vtc.Const(student) if symmetric else None,
+        )
+    return d_teacher, d_student
 
 
 class FusedKLDivTriton(torch.autograd.Function):
@@ -232,7 +181,6 @@ class FusedKLDivTriton(torch.autograd.Function):
             )
         ctx.save_for_backward(teacher_logits, student_logits, mask)
 
-        ctx.use_fp64 = use_fp64
         ctx.symmetric = symmetric
         return kl_loss
 
@@ -250,35 +198,8 @@ class FusedKLDivTriton(torch.autograd.Function):
         """
         teacher_logits, student_logits, mask = ctx.saved_tensors
 
-        use_fp64 = ctx.use_fp64
-        symmetric = ctx.symmetric
-
-        # the kernel writes all the values (including zeros), no need to initialize the gradients
-        student_grad_logits = torch.empty_like(student_logits)
-        teacher_grad_logits = torch.empty_like(teacher_logits) if symmetric else student_grad_logits  # dummy
-        grad_kl_loss = grad_kl_loss.contiguous()
-
-        with cuda_device_guard(teacher_logits):
-            _kl_div_bwd_kernel[(teacher_logits.shape[0], teacher_logits.shape[1], teacher_logits.shape[2])](
-                teacher_logits_ptr=teacher_logits,
-                student_logits_ptr=student_logits,
-                grad_kl_loss_ptr=grad_kl_loss,
-                mask_ptr=mask,
-                max_source_len=teacher_logits.shape[1],
-                max_target_len_plus_1=teacher_logits.shape[2],
-                num_labels=teacher_logits.shape[3],
-                teacher_grad_out_ptr=teacher_grad_logits,
-                student_grad_out_ptr=student_grad_logits,
-                BLOCK_SIZE=triton.next_power_of_2(teacher_logits.shape[-1]),
-                USE_FP64=use_fp64,
-                SYMMETRIC=symmetric,
-                ACCUMULATE=False,
-            )
-
-        if symmetric:
-            return teacher_grad_logits, student_grad_logits, None, None
-        else:
-            return None, student_grad_logits, None, None
+        d_teacher, d_student = _kl_div_backward(teacher_logits, student_logits, mask, grad_kl_loss, ctx.symmetric)
+        return d_teacher, d_student, None, None
 
 
 def kl_loss_triton(
