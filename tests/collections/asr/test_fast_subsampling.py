@@ -438,3 +438,64 @@ def test_state_dict_is_identical_with_and_without_triton():
 
     without_triton.load_state_dict(with_triton.state_dict())
     with_triton.load_state_dict(without_triton.state_dict())
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(not CUDA_TRITON_AVAILABLE, reason="CUDA and Triton are required")
+@pytest.mark.gpu
+@pytest.mark.parametrize("batch,time,pad", [(0, 8, 1), (2, 0, 1), (2, 0, 2)])
+def test_depthwise_empty_input(batch, time, pad):
+    """With asymmetric padding an empty input can still produce bias-only rows."""
+    from nemo.collections.asr.parts.triton.depthwise_conv import dw_conv2d
+
+    features = torch.empty(batch, time, 10, 8, device="cuda", requires_grad=True)
+    weight = torch.ones(8, 1, 3, 3, device="cuda", requires_grad=True)
+    bias = torch.arange(8, device="cuda", dtype=torch.float32, requires_grad=True)
+    lengths = torch.full((batch,), time, device="cuda", dtype=torch.long)
+    out = dw_conv2d(features, weight, bias, 2, pad, 1, lengths, (lengths + pad) // 2)
+    assert out.shape == (batch, (time + pad) // 2, (10 + pad) // 2, 8)
+    ref_bias = bias.detach().double().requires_grad_()
+    expected = ref_bias.expand(out.shape)
+    torch.testing.assert_close(out.double(), expected)
+    seed = torch.randn_like(out)
+    dx, dw, db = torch.autograd.grad(out, (features, weight, bias), seed)
+    assert dx.shape == features.shape
+    assert torch.count_nonzero(dw) == 0
+    torch.testing.assert_close(
+        db.double(), torch.autograd.grad(expected, ref_bias, seed.double())[0], atol=1e-6, rtol=1e-6
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(not CUDA_TRITON_AVAILABLE, reason="CUDA and Triton are required")
+@pytest.mark.gpu
+def test_depthwise_pullback_with_asymmetric_padding():
+    """Check every input and parameter with overlapping windows and a partial channel tile."""
+    from nemo.collections.asr.parts.triton.depthwise_conv import dw_conv2d
+
+    torch.manual_seed(36)
+    shapes = [(3, 9, 7, 17), (17, 1, 3, 3), (17,)]
+    tensors = [torch.randn(shape, device="cuda", requires_grad=True) for shape in shapes]
+    lengths = torch.tensor([9, 4, 0], device="cuda")
+    out_lengths = (lengths + 1) // 2
+    actual = dw_conv2d(*tensors, (2, 1), (1, 0), (1, 2), lengths, out_lengths)
+
+    x, w, b = [t.detach().double().requires_grad_() for t in tensors]
+    x_masked = x * (torch.arange(9, device=x.device)[None, :, None, None] < lengths[:, None, None, None])
+    padded = torch.nn.functional.pad(x_masked.permute(0, 3, 1, 2), (0, 2, 1, 1))
+    expected = torch.nn.functional.conv2d(padded, w, b, stride=(2, 1), groups=17).permute(0, 2, 3, 1)
+    expected = expected * (torch.arange(5, device=x.device)[None, :, None, None] < out_lengths[:, None, None, None])
+    torch.testing.assert_close(actual.double(), expected, rtol=1e-5, atol=1e-5)
+    lengths.zero_()
+    out_lengths.zero_()
+    seed = torch.randn_like(actual)
+    before = seed.clone()
+    reference = torch.autograd.grad(expected, (x, w, b), seed.double())
+    for upstream in (seed, torch.zeros_like(seed), seed):
+        grads = torch.autograd.grad(actual, tensors, upstream, retain_graph=True)
+        for grad, ref in zip(grads, reference):
+            if upstream is seed:
+                torch.testing.assert_close(grad.double(), ref, atol=1e-5, rtol=1e-5)
+            else:
+                assert torch.count_nonzero(grad) == 0
+        torch.testing.assert_close(before, seed, rtol=0, atol=0)
