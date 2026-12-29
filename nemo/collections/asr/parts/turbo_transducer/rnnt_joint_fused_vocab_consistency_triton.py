@@ -32,6 +32,7 @@ the teacher and the student: [2B, T, range_size, hidden]; both losses are comput
 import torch
 import triton
 import triton.language as tl
+import vtc
 from torch.autograd.function import once_differentiable
 
 from nemo.collections.asr.parts.triton._vtc import autotune_reverse
@@ -189,9 +190,6 @@ def _rnnt_joint_fused_vocab_consistency_fwd_triton_kernel(
     BF16_MM: tl.constexpr = False,
     BIAS_STRIDE: tl.constexpr = 0,
     chunk_start=0,
-    frozen_hidden_ptr=None,
-    frozen_weight_ptr=None,
-    frozen_bias_ptr=None,
     frozen_lse_ptr=None,
 ):
     """
@@ -290,8 +288,8 @@ def _rnnt_joint_fused_vocab_consistency_fwd_triton_kernel(
     student_exp_sum = tl.zeros([PAIR_BLOCK], dtype=compute_dtype)
     student_kl_sum = tl.zeros([PAIR_BLOCK], dtype=compute_dtype)
 
-    # For AD each KL target is constant. The existing forward log normalizers and
-    # passive aliases of the projection inputs define these target distributions.
+    # For AD each KL target is constant. Reuse this tile's logits with the
+    # corresponding log normalizer from the forward pass.
     DETACHED: tl.constexpr = frozen_lse_ptr is not None
     if DETACHED:
         frozen_teacher_lse = tl.load(frozen_lse_ptr + teacher_lattice_offsets, mask=blank_mask, other=0.0)
@@ -383,37 +381,9 @@ def _rnnt_joint_fused_vocab_consistency_fwd_triton_kernel(
             teacher_blank_logits += tl.sum(tl.where(blank_columns, teacher_logits, 0.0), axis=-1)
             student_target_logits += tl.sum(tl.where(target_columns, student_logits, 0.0), axis=-1)
             student_blank_logits += tl.sum(tl.where(blank_columns, student_logits, 0.0), axis=-1)
-            teacher_kl_sum += _target_kl_block(
-                frozen_hidden_ptr,
-                frozen_weight_ptr,
-                frozen_bias_ptr,
-                frozen_teacher_lse,
-                teacher_rows,
-                blank_mask,
-                weight_rows,
-                vocab_mask,
-                student_logits,
-                hidden_dim,
-                HIDDEN_BLOCK,
-                matmul_dtype,
-                USE_HIGH_PRECISION_MM,
-            )
+            teacher_kl_sum += _target_kl_block(teacher_logits, frozen_teacher_lse, vocab_mask, student_logits)
             if SYMMETRICAL:
-                student_kl_sum += _target_kl_block(
-                    frozen_hidden_ptr,
-                    frozen_weight_ptr,
-                    frozen_bias_ptr,
-                    frozen_student_lse,
-                    student_rows,
-                    blank_mask,
-                    weight_rows,
-                    vocab_mask,
-                    teacher_logits,
-                    hidden_dim,
-                    HIDDEN_BLOCK,
-                    matmul_dtype,
-                    USE_HIGH_PRECISION_MM,
-                )
+                student_kl_sum += _target_kl_block(student_logits, frozen_student_lse, vocab_mask, teacher_logits)
 
     teacher_lse = teacher_max + tl.log(teacher_exp_sum)
     student_lse = student_max + tl.log(student_exp_sum)
@@ -514,28 +484,9 @@ def _rnnt_joint_fused_vocab_consistency_fwd_triton_kernel(
 
 
 @triton.jit
-def _target_kl_block(
-    hidden_ptr,
-    weight_ptr,
-    bias_ptr,
-    lse,
-    rows,
-    valid,
-    columns,
-    mask,
-    other_logits,
-    hidden_dim: tl.constexpr,
-    HIDDEN_BLOCK: tl.constexpr,
-    dtype: tl.constexpr,
-    USE_HIGH_PRECISION_MM: tl.constexpr,
-):
-    """A vocabulary block of E_target[target logits - other logits] with the saved target normalizer."""
-    bias = tl.load(bias_ptr + columns, mask=mask, other=0.0).to(tl.float32)
-    logits = tl.zeros_like(other_logits) + bias[None, :]
-    for start in tl.range(0, hidden_dim, HIDDEN_BLOCK):
-        hidden = load_rows_block(hidden_ptr, rows, valid, start, hidden_dim, HIDDEN_BLOCK).to(dtype)
-        weight = load_rows_block(weight_ptr, columns, mask, start, hidden_dim, HIDDEN_BLOCK).to(dtype)
-        logits += matmul(hidden, weight.T, USE_HIGH_PRECISION=USE_HIGH_PRECISION_MM)
+def _target_kl_block(target_logits, lse, mask, other_logits):
+    """Only the other logits are active in this direction of the KL loss."""
+    logits = vtc.stop_gradient(target_logits)
     probability = tl.where(mask[None, :], tl.exp(logits - lse[:, None]), 0.0)
     return tl.sum(probability * (logits - other_logits), axis=-1)
 
@@ -784,9 +735,6 @@ class _RnntJointFusedVocabConsistencyTritonFunction(torch.autograd.Function):
                     tgt_lengths_ptr=tgt_lengths,
                     weight_ptr=projection,
                     bias_ptr=offset,
-                    frozen_hidden_ptr=hidden,
-                    frozen_weight_ptr=projection,
-                    frozen_bias_ptr=offset,
                     frozen_lse_ptr=log_sum_exp_scores,
                     log_sum_exp_out_ptr=None,
                     target_logprobs_out_ptr=grad_target_scores,
@@ -1007,9 +955,6 @@ def _rnnt_joint_fused_vocab_consistency_bwd_chunked(
                 tgt_lengths_ptr=tgt_lengths,
                 weight_ptr=matmul_weight,
                 bias_ptr=row_bias[: 2 * chunk_size],
-                frozen_hidden_ptr=hidden,
-                frozen_weight_ptr=matmul_weight,
-                frozen_bias_ptr=bias,
                 frozen_lse_ptr=log_sum_exp_scores,
                 log_sum_exp_out_ptr=None,
                 target_logprobs_out_ptr=grad_target_scores,
