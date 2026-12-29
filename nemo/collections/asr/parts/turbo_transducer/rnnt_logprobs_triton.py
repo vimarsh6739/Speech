@@ -87,83 +87,6 @@ def _rnnt_logprobs_fwd_kernel(
         tl.store(target_scores_out_ptr + flat_index_grid, (target_logit - logits_max) - shifted_log_sum_exp)
 
 
-@triton.jit(do_not_specialize=["max_source_len", "max_target_len_plus_1", "num_targets", "blank_id"])
-def _rnnt_logprobs_bwd_kernel(
-    logits_ptr,
-    grad_logits_out_ptr,
-    targets_ptr,
-    shifted_log_sum_exp_ptr,  # log-sum-exp of logits shifted by the maximum (from forward)
-    src_lengths_ptr,
-    tgt_lengths_ptr,
-    max_source_len: int,
-    max_target_len_plus_1: int,
-    num_labels: int,
-    blank_id: int,
-    num_targets: int,  # size of the last dimension of (contiguous) targets
-    grad_target_scores_ptr,
-    grad_blank_scores_ptr,
-    grad_clamp_ptr,  # per-utterance thresholds for gradient clamping of size [B], used only if USE_GRAD_CLAMP
-    BLOCK_SIZE: tl.constexpr,
-    USE_FP64: tl.constexpr,
-    USE_GRAD_CLAMP: tl.constexpr,
-):
-    """
-    Backward kernel for RNN-T log probs. Stores result in `grad_logits_out_ptr`.
-    We recalculate part of the forward here to avoid using extra memory in forward.
-    The kernel writes the full gradient tensor (zeros for positions outside the lengths or with zero upstream
-    gradient), so the output buffer does not require initialization.
-    Calculations are performed in float32 or float64 based on USE_FP64.
-    If USE_GRAD_CLAMP is set, each element of the gradient for the utterance `b` is clamped to
-    `[-grad_clamp[b], grad_clamp[b]]` (NaN values are preserved); otherwise `grad_clamp_ptr` is not used.
-    """
-    batch_i = tl.program_id(axis=0).to(tl.int64)
-    source_i = tl.program_id(axis=1).to(tl.int64)
-    target_i = tl.program_id(axis=2).to(tl.int64)
-
-    flat_index_grid = (batch_i * max_source_len + source_i) * max_target_len_plus_1 + target_i
-    # offset in [B, T, U+1, V] tensor for the current vector with grad_logits
-    grad_logits_out_ptr += flat_index_grid * num_labels
-    col_offsets = tl.arange(0, BLOCK_SIZE)
-    mask = col_offsets < num_labels
-
-    # load lengths for source/target; target length is limited by the size of the lattice (see forward kernel)
-    source_len = tl.load(src_lengths_ptr + batch_i)
-    target_len = tl.minimum(tl.load(tgt_lengths_ptr + batch_i), max_target_len_plus_1 - 1)
-    if source_i >= source_len or target_i > target_len:
-        # no calculations required, gradient is zero
-        tl.store(grad_logits_out_ptr + col_offsets, tl.zeros([BLOCK_SIZE], dtype=tl.float32), mask=mask)
-        return
-
-    compute_dtype = tl.float64 if USE_FP64 else tl.float32
-
-    blank_grad = tl.load(grad_blank_scores_ptr + flat_index_grid).to(compute_dtype)
-    target_i_valid = target_i < target_len
-    target_grad = tl.load(grad_target_scores_ptr + flat_index_grid, mask=target_i_valid, other=0.0).to(compute_dtype)
-    if blank_grad == 0.0 and target_grad == 0.0:
-        tl.store(grad_logits_out_ptr + col_offsets, tl.zeros([BLOCK_SIZE], dtype=tl.float32), mask=mask)
-        return
-
-    logits_ptr += flat_index_grid * num_labels
-    logits = tl.load(logits_ptr + col_offsets, mask=mask, other=-float("inf")).to(compute_dtype)
-    # stable log softmax calculation (relative to the maximum logit, see forward kernel)
-    shifted_log_sum_exp = tl.load(shifted_log_sum_exp_ptr + flat_index_grid)
-    log_softmax = (logits - tl.max(logits, axis=0)) - shifted_log_sum_exp
-    # softmax for gradient
-    softmax = tl.exp(log_softmax)
-
-    target_id = tl.load(
-        targets_ptr + batch_i * num_targets + target_i, mask=target_i_valid & (target_i < num_targets), other=-1
-    )
-
-    grad_not_in_targets = (-softmax) * (blank_grad + target_grad)
-    grad = tl.where(col_offsets == blank_id, blank_grad + grad_not_in_targets, grad_not_in_targets)
-    grad = tl.where(col_offsets == target_id, target_grad + grad_not_in_targets, grad)
-    if USE_GRAD_CLAMP:
-        grad_clamp = tl.load(grad_clamp_ptr + batch_i).to(compute_dtype)
-        grad = tl.clamp(grad, -grad_clamp, grad_clamp, propagate_nan=tl.PropagateNan.ALL)
-    tl.store(grad_logits_out_ptr + col_offsets, grad, mask=mask)
-
-
 class RnntLogProbs(torch.autograd.Function):
     """
     Function to calculate log probabilities for target and blank labels for RNN-T, supporting torch.autograd.
@@ -484,28 +407,38 @@ def _rnnt_logprobs_bwd(
     If `grad_clamp` (per-utterance thresholds of size [B]) is passed, the gradient for the utterance `b`
     is clamped to `[-grad_clamp[b], grad_clamp[b]]`.
     """
+    import vtc
+
     batch_size, max_source_len, max_target_len_plus_1, num_labels = logits.shape
-    # the kernel writes all the values (including zeros), no need to initialize the gradient
-    grad_logits = torch.empty_like(logits)
+    grad_logits = torch.zeros_like(logits)
+    if not logits.numel():
+        return grad_logits
+    reverse = vtc.autodiff(
+        _rnnt_logprobs_fwd_kernel,
+        fast_math=True,
+        strong_zero=True,
+        zeroed_grad_args=("logits_ptr",),
+        saved_output_args=("shifted_log_sum_exp_out_ptr",),
+    )
     with cuda_device_guard(logits):
-        _rnnt_logprobs_bwd_kernel[(batch_size, max_source_len, max_target_len_plus_1)](
-            logits_ptr=logits,
-            grad_logits_out_ptr=grad_logits,
-            targets_ptr=targets,
-            shifted_log_sum_exp_ptr=shifted_log_sum_exp,
-            src_lengths_ptr=src_lengths,
-            tgt_lengths_ptr=tgt_lengths,
+        reverse[(batch_size, max_source_len, max_target_len_plus_1)](
+            logits_ptr=vtc.Duplicated(logits, grad_logits),
+            # Empty transcripts have no target storage. Keep num_targets=0 so this pointer stays masked.
+            targets_ptr=vtc.Const(targets if targets.numel() else targets.new_empty(1)),
+            src_lengths_ptr=vtc.Const(src_lengths),
+            tgt_lengths_ptr=vtc.Const(tgt_lengths),
             max_source_len=max_source_len,
             max_target_len_plus_1=max_target_len_plus_1,
             num_labels=num_labels,
             blank_id=blank_id,
             num_targets=targets.shape[1],
-            # upstream gradients can be non-contiguous (e.g., expanded after `sum()`)
-            grad_target_scores_ptr=grad_target_scores.contiguous(),
-            grad_blank_scores_ptr=grad_blank_scores.contiguous(),
-            grad_clamp_ptr=grad_clamp,
+            target_scores_out_ptr=vtc.DuplicatedNoNeed.from_seed(grad_target_scores.contiguous()),
+            blank_scores_out_ptr=vtc.DuplicatedNoNeed.from_seed(grad_blank_scores.contiguous()),
+            shifted_log_sum_exp_out_ptr=vtc.Const(shifted_log_sum_exp),
             BLOCK_SIZE=triton.next_power_of_2(num_labels),
             USE_FP64=logits.dtype == torch.float64,
-            USE_GRAD_CLAMP=grad_clamp is not None,
         )
+    if grad_clamp is not None:
+        bound = grad_clamp[:, None, None, None]
+        grad_logits.clamp_(-bound, bound)
     return grad_logits

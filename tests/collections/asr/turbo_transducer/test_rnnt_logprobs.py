@@ -134,6 +134,40 @@ class TestRnntLogProbs:
         (target_scales * target_scores + blank_scales * blank_scores).sum().backward()
         assert torch.allclose(logits.grad, reference_logits.grad, atol=1e-5)
 
+    @pytest.mark.parametrize("batch,time", [(2, 4), (0, 4), (2, 0)])
+    def test_empty_transcript_storage(self, batch, time):
+        """A batch of empty transcripts still has a scored blank at every frame."""
+        logits = torch.randn(batch, time, 1, 5, device="cuda", requires_grad=True)
+        targets = torch.empty(batch, 0, dtype=torch.long, device="cuda")
+        target, blank = rnnt_logprobs_triton(logits, targets, blank_id=2)
+        ref = logits.detach().double().requires_grad_()
+        expected = ref.log_softmax(-1)[..., 2]
+        assert target.shape == blank.shape
+        assert torch.count_nonzero(target) == 0
+        torch.testing.assert_close(blank.double(), expected, rtol=1e-6, atol=1e-6)
+        seed = torch.randn_like(blank)
+        (grad,) = torch.autograd.grad((target, blank), logits, (torch.randn_like(target), seed))
+        (want,) = torch.autograd.grad(expected, ref, seed.double())
+        torch.testing.assert_close(grad.double(), want, rtol=1e-6, atol=1e-6)
+
+    def test_both_scores_select_the_same_class(self):
+        """A blank ID in the target buffer gives two uses of the same log probability."""
+        logits = torch.tensor([[[[0.2, -0.4, 0.8], [-0.5, 0.3, 0.1]]]], device="cuda", requires_grad=True)
+        targets = torch.tensor([[1]], device="cuda")
+        outputs = rnnt_logprobs_triton(logits, targets, blank_id=1)
+        ref_logits = logits.detach().double().requires_grad_()
+        expected = rnnt_logprobs_torch(ref_logits, targets, blank_id=1)
+        for actual, ref in zip(outputs, expected, strict=True):
+            torch.testing.assert_close(actual.double(), ref, rtol=1e-6, atol=1e-6)
+        seeds = (torch.tensor([[[0.5, 2.0]]], device="cuda"), torch.tensor([[[-0.75, 1.25]]], device="cuda"))
+        original = tuple(g.clone() for g in seeds)
+        (grad,) = torch.autograd.grad(outputs, logits, seeds, retain_graph=True)
+        (ref_grad,) = torch.autograd.grad(expected, ref_logits, original)
+        torch.testing.assert_close(grad.double(), ref_grad, rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(seeds, original, rtol=0, atol=0)
+        (zero,) = torch.autograd.grad(outputs, logits, tuple(torch.zeros_like(g) for g in seeds))
+        assert torch.count_nonzero(zero) == 0
+
     def test_constant_large_logits(self):
         """Uniform distribution for constant logits of any magnitude."""
         vocab_size_with_blank = SHAPES[0][-1] + 1
