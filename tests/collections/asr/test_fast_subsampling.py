@@ -499,3 +499,63 @@ def test_depthwise_pullback_with_asymmetric_padding():
             else:
                 assert torch.count_nonzero(grad) == 0
         torch.testing.assert_close(before, seed, rtol=0, atol=0)
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(not CUDA_TRITON_AVAILABLE, reason="CUDA and Triton are required")
+@pytest.mark.gpu
+@pytest.mark.parametrize("pad_start,time", [(1, 21), (2, 21), (2, 0)])
+def test_fused_head_parameter_gradients(pad_start, time):
+    """Use exactly representable values to separate the ReLU convention from TF32 roundoff."""
+    from nemo.collections.asr.parts.triton.subsampling import fused_conv_relu_dw
+
+    torch.manual_seed(38)
+    channels = 19
+    mel = torch.randint(-3, 4, (2, 1, time, 18), device="cuda").float() / 4
+    shapes = [(channels, 1, 3, 3), (channels,)] * 2
+    params = [torch.randint(-4, 5, shape, device="cuda").float() / 8 for shape in shapes]
+    # Exactly zero preactivation in the entire first channel.
+    params[0][0] = 0
+    params[1][0] = 0
+    params = [p.requires_grad_() for p in params]
+    lengths = torch.tensor([time, min(time, 3)], device="cuda")
+    result, actual_lengths = fused_conv_relu_dw(mel, *params, pad_start, 1, lengths)
+
+    def conv(x, w, b, lengths, groups):
+        valid = torch.arange(x.shape[2], device=x.device)[None, None, :, None] < lengths[:, None, None, None]
+        padded = torch.nn.functional.pad(x * valid, (pad_start, 1, pad_start, 1))
+        return torch.nn.functional.conv2d(padded, w, b, stride=2, groups=groups), (lengths + pad_start) // 2
+
+    w, b, taps, bias = [p.detach().double().requires_grad_() for p in params]
+    mid, mid_lengths = conv(mel.double(), w, b, lengths, 1)
+    out, expected_lengths = conv(mid.relu(), taps, bias, mid_lengths, channels)
+    valid = torch.arange(out.shape[2], device=out.device)[None, None, :, None] < expected_lengths[:, None, None, None]
+    expected = (out * valid).permute(0, 2, 3, 1)
+    torch.testing.assert_close(actual_lengths, expected_lengths)
+    torch.testing.assert_close(result.double(), expected, atol=0, rtol=0)
+
+    seed = torch.randint(-5, 6, result.shape, device="cuda").float() / 8
+    before = seed.clone()
+    ref = torch.autograd.grad(expected, (w, b, taps, bias), seed.double())
+    for incoming in (seed, torch.zeros_like(seed), seed):
+        grads = torch.autograd.grad(result, params, incoming, retain_graph=True)
+        for grad, target in zip(grads, ref):
+            want = target if incoming is seed else torch.zeros_like(target)
+            torch.testing.assert_close(grad.double(), want, atol=0, rtol=0)
+        torch.testing.assert_close(seed, before, atol=0, rtol=0)
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(not CUDA_TRITON_AVAILABLE, reason="CUDA and Triton are required")
+@pytest.mark.gpu
+@pytest.mark.parametrize("batch,time", [(0, 8), (2, 0)])
+def test_fused_head_empty_output(batch, time):
+    from nemo.collections.asr.parts.triton.subsampling import fused_conv_relu_dw
+
+    mel = torch.empty(batch, 1, time, 10, device="cuda")
+    params = [torch.randn(shape, device="cuda", requires_grad=True) for shape in [(8, 1, 3, 3), (8,)] * 2]
+    lengths = torch.full((batch,), time, device="cuda", dtype=torch.long)
+    out, _ = fused_conv_relu_dw(mel, *params, 1, 1, lengths)
+    assert out.numel() == 0
+    for grad in torch.autograd.grad(out.sum(), params):
+        assert torch.count_nonzero(grad) == 0

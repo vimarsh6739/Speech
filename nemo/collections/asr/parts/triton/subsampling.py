@@ -40,15 +40,9 @@ multiplied by one vector and summed.
 Only the two output values reach memory, channels-last for the 1x1 convolution that follows.
 ``relu_out`` is the largest tensor in the stage and is never written.
 
-Backward mirrors it:
-
-    grad_relu_out     = (grad_bin0*taps_bin0 + grad_bin1*taps_bin1) * (relu_out > 0)
-    grad_conv_weight += dot(grad_relu_out, feats^T)
-    acc_bin0         += grad_bin0 * relu_out          outer products -> grad depthwise
-    acc_bin1         += grad_bin1 * relu_out
-
-``mel`` is a leaf, so it gets no gradient. ``grad_conv_bias`` comes out of the same dot as
-``grad_conv_weight``, in its column TAPS; see the backward kernel.
+VTC differentiates this kernel with the mel input held constant. Both packed
+tap arrays are active. The caller merges their gradients into a single
+depthwise parameter, reversing the existing packing step.
 
 The 9 taps and 15 positions are padded to PAD, the next power of two, as ``tl.arange`` and
 ``tl.dot`` require, and the surplus is masked.
@@ -60,7 +54,9 @@ import torch
 import triton
 import triton.language as tl
 
-# The geometry both kernels hardcode in their index arithmetic. Names, not knobs. They must be
+from nemo.collections.asr.parts.triton._vtc import autotune_reverse
+
+# The geometry the kernels hardcode in their index arithmetic. Names, not knobs. They must be
 # ``tl.constexpr``: @triton.jit rejects a plain int global. ``.value`` unwraps one for the
 # tensor arithmetic that would otherwise return a wrapped constexpr.
 KERNEL = tl.constexpr(3)
@@ -77,16 +73,6 @@ def _forward_configs():
         triton.Config({"CHANNEL_BLOCK": block, "TIME_ROWS": rows}, num_warps=warps)
         for block in (64, 128)
         for rows in (4, 8)
-        for warps in (2, 4)
-    ]
-
-
-def _backward_configs():
-    return [
-        triton.Config({"CHANNEL_BLOCK": block, "TIME_ROWS": rows, "TILE_SPLITS": splits}, num_warps=warps)
-        for block in (64, 128)
-        for rows in (1, 2, 4)
-        for splits in (1024, 4096)
         for warps in (2, 4)
     ]
 
@@ -213,8 +199,10 @@ def _forward_kernel(
                 mel_freq,
                 pad_start,
             )
-            relu_out = tl.dot(conv_taps, feats) + conv_bias[:, None]
-            relu_out = tl.where(pos_ok[None, :], tl.maximum(relu_out, 0.0), 0.0)
+            # Keep the original dot precision when replaying from FP32 parameter storage.
+            relu_out = tl.dot(conv_taps.to(feats.dtype), feats) + conv_bias[:, None]
+            # PyTorch ReLU selects the constant branch at zero.
+            relu_out = tl.where(pos_ok[None, :] & (relu_out > 0.0), relu_out, 0.0)
 
             out_bin0 = depth_bias + tl.sum(relu_out * taps_bin0, 1)
             out_bin1 = depth_bias + tl.sum(relu_out * taps_bin1, 1)
@@ -243,132 +231,10 @@ def _forward_kernel(
         )
 
 
-# reset_to_zero: this kernel accumulates with atomic_add, and autotune re-runs each config.
-@triton.autotune(
-    configs=_backward_configs(),
-    key=["channels", "out_freq"],
-    reset_to_zero=[
-        "grad_conv_weight_ptr",
-        "grad_conv_bias_ptr",
-        "acc_bin0_ptr",
-        "acc_bin1_ptr",
-        "grad_depth_bias_ptr",
-    ],
+_backward_kernel = autotune_reverse(
+    _forward_kernel,
+    ("conv_weight_ptr", "conv_bias_ptr", "taps_bin0_ptr", "taps_bin1_ptr", "depth_bias_ptr"),
 )
-@triton.jit
-def _backward_kernel(
-    mel_ptr,
-    conv_weight_ptr,
-    conv_bias_ptr,
-    taps_bin0_ptr,
-    taps_bin1_ptr,
-    grad_output_ptr,
-    grad_conv_weight_ptr,
-    grad_conv_bias_ptr,
-    acc_bin0_ptr,
-    acc_bin1_ptr,
-    grad_depth_bias_ptr,
-    mel_len_ptr,
-    relu_out_len_ptr,
-    out_len_ptr,
-    pad_start,
-    channels,
-    out_time,
-    out_freq,
-    mel_freq,
-    relu_out_freq,
-    batch_size,
-    mel_batch_stride,
-    mel_time_stride,
-    grad_batch_stride,
-    grad_time_stride,
-    grad_freq_stride,
-    TIME_ROWS: tl.constexpr,
-    CHANNEL_BLOCK: tl.constexpr,
-    TILE_SPLITS: tl.constexpr,
-):
-    channel = tl.program_id(0) * CHANNEL_BLOCK + tl.arange(0, CHANNEL_BLOCK)
-    channel_mask = channel < channels
-    tap = tl.arange(0, PAD)
-    window_pos = tl.arange(0, PAD)
-    conv_taps, conv_bias, taps_bin0, taps_bin1 = _load_params(
-        conv_weight_ptr, conv_bias_ptr, taps_bin0_ptr, taps_bin1_ptr, channel, channel_mask
-    )
-
-    # Columns 0..TAPS-1 accumulate the conv0 weight gradients, column TAPS accumulates the bias gradient.
-    grad_conv_weight = tl.zeros([CHANNEL_BLOCK, PAD], tl.float32)
-    acc_bin0 = tl.zeros([CHANNEL_BLOCK, PAD], tl.float32)
-    acc_bin1 = tl.zeros([CHANNEL_BLOCK, PAD], tl.float32)
-    grad_depth_bias = tl.zeros([CHANNEL_BLOCK], tl.float32)
-
-    freq_tiles = tl.cdiv(out_freq, NUM_BINS)
-    tiles_per_batch = tl.cdiv(out_time, TIME_ROWS) * freq_tiles
-    for tile in range(tl.program_id(1), batch_size * tiles_per_batch, TILE_SPLITS):
-        batch = tile // tiles_per_batch
-        tile_in_batch = tile % tiles_per_batch
-        first_out_row = (tile_in_batch // freq_tiles) * TIME_ROWS
-        bin0_col = (tile_in_batch % freq_tiles) * NUM_BINS
-        batch_base = batch * mel_batch_stride
-        this_mel_len = tl.load(mel_len_ptr + batch)
-        this_relu_out_len = tl.load(relu_out_len_ptr + batch)
-        this_out_len = tl.load(out_len_ptr + batch)
-
-        # Tiles past the utterance contribute nothing to any gradient.
-        if first_out_row < this_out_len:
-            for step in tl.static_range(TIME_ROWS):
-                relu_out_row, relu_out_col, pos_ok = _window_cells(
-                    first_out_row + step, bin0_col, this_relu_out_len, relu_out_freq, pad_start
-                )
-                feats = _load_window(
-                    mel_ptr,
-                    batch_base,
-                    mel_time_stride,
-                    relu_out_row,
-                    relu_out_col,
-                    pos_ok,
-                    this_mel_len,
-                    mel_freq,
-                    pad_start,
-                )
-                # The bias enters conv0 as `bias * 1`, making it a tap whose input is always 1,
-                # so its gradient is the same sum as any other tap's. Row TAPS of `feats` is
-                # padding, so ones there produce the bias gradient in column TAPS.
-                # conv_taps is zero in that row, so the conv0 recompute is unaffected.
-                feats = tl.where((tap == TAPS)[:, None] & pos_ok[None, :], tl.full((1, 1), 1.0, feats.dtype), feats)
-                pre_relu = tl.dot(conv_taps, feats) + conv_bias[:, None]
-                live = pos_ok[None, :] & (pre_relu > 0.0)
-                relu_out = tl.where(live, pre_relu, 0.0)
-
-                time_valid = channel_mask & (first_out_row + step < out_time) & (first_out_row + step < this_out_len)
-                grad_base = (
-                    grad_output_ptr
-                    + batch * grad_batch_stride
-                    + (first_out_row + step) * grad_time_stride
-                    + bin0_col * grad_freq_stride
-                    + channel
-                )
-                grad_bin0 = tl.load(grad_base, mask=time_valid, other=0.0).to(tl.float32)
-                grad_bin1 = tl.load(
-                    grad_base + grad_freq_stride, mask=time_valid & (bin0_col + 1 < out_freq), other=0.0
-                ).to(tl.float32)
-
-                grad_depth_bias += grad_bin0 + grad_bin1
-                acc_bin0 += grad_bin0[:, None] * relu_out
-                acc_bin1 += grad_bin1[:, None] * relu_out
-
-                grad_relu_out = tl.where(live, grad_bin0[:, None] * taps_bin0 + grad_bin1[:, None] * taps_bin1, 0.0)
-                grad_conv_weight += tl.dot(grad_relu_out.to(feats.dtype), tl.trans(feats))
-
-    grad_conv_bias = tl.sum(tl.where((tap == TAPS)[None, :], grad_conv_weight, 0.0), 1)
-    tl.atomic_add(
-        grad_conv_weight_ptr + channel[:, None] * PAD + tap[None, :],
-        grad_conv_weight,
-        mask=channel_mask[:, None] & (tap < TAPS)[None, :],
-    )
-    tl.atomic_add(acc_bin0_ptr + channel[:, None] * PAD + window_pos[None, :], acc_bin0, mask=channel_mask[:, None])
-    tl.atomic_add(acc_bin1_ptr + channel[:, None] * PAD + window_pos[None, :], acc_bin1, mask=channel_mask[:, None])
-    tl.atomic_add(grad_conv_bias_ptr + channel, grad_conv_bias, mask=channel_mask)
-    tl.atomic_add(grad_depth_bias_ptr + channel, grad_depth_bias, mask=channel_mask)
 
 
 def _downsampled_length(length, pad_total):
@@ -434,6 +300,7 @@ class _FusedSubsampling(torch.autograd.Function):
         taps_bin0, taps_bin1 = _build_bin_taps(depth_weight)
         conv_weight_cast, conv_bias_cast = conv_weight.to(dtype), conv_bias.to(dtype)
         taps_bin0, taps_bin1 = taps_bin0.to(dtype), taps_bin1.to(dtype)
+        depth_bias_cast = depth_bias.to(dtype)
         output = torch.empty((batch_size, out_time, out_freq, channels), device=mel.device, dtype=dtype)
 
         def grid(meta):
@@ -451,7 +318,7 @@ class _FusedSubsampling(torch.autograd.Function):
                 conv_bias_cast,
                 taps_bin0,
                 taps_bin1,
-                depth_bias.to(dtype),
+                depth_bias_cast,
                 output,
                 mel_lengths,
                 relu_out_lengths,
@@ -475,6 +342,7 @@ class _FusedSubsampling(torch.autograd.Function):
             conv_bias_cast,
             taps_bin0,
             taps_bin1,
+            depth_bias_cast,
             mel_lengths.clone(),
             relu_out_lengths.clone(),
             out_lengths.clone(),
@@ -485,50 +353,57 @@ class _FusedSubsampling(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        (mel, conv_weight, conv_bias, taps_bin0, taps_bin1, mel_lengths, relu_out_lengths, out_lengths) = (
+        (mel, conv_weight, conv_bias, taps_bin0, taps_bin1, depth_bias, mel_lengths, relu_out_lengths, out_lengths) = (
             ctx.saved_tensors
         )
         (batch_size, channels, mel_freq, relu_out_freq, out_time, out_freq, pad_start) = ctx.shapes
         grad_output = grad_output.contiguous()
-        device = grad_output.device
-        grad_conv_weight = torch.zeros((channels, PAD), device=device, dtype=torch.float32)
-        grad_conv_bias = torch.zeros((channels,), device=device, dtype=torch.float32)
-        acc_bin0 = torch.zeros((channels, PAD), device=device, dtype=torch.float32)
-        acc_bin1 = torch.zeros((channels, PAD), device=device, dtype=torch.float32)
-        grad_depth_bias = torch.zeros((channels,), device=device, dtype=torch.float32)
+        grad_conv_weight = torch.zeros_like(conv_weight, dtype=torch.float32)
+        grad_conv_bias = torch.zeros_like(conv_bias, dtype=torch.float32)
+        acc_bin0 = torch.zeros_like(taps_bin0, dtype=torch.float32)
+        acc_bin1 = torch.zeros_like(taps_bin1, dtype=torch.float32)
+        grad_depth_bias = torch.zeros_like(depth_bias, dtype=torch.float32)
 
         def grid(meta):
-            tiles = batch_size * triton.cdiv(out_time, meta["TIME_ROWS"]) * triton.cdiv(out_freq, NUM_BINS)
-            return triton.cdiv(channels, meta["CHANNEL_BLOCK"]), min(meta["TILE_SPLITS"], tiles)
+            return (
+                triton.cdiv(out_time, meta["TIME_ROWS"]) * triton.cdiv(out_freq, NUM_BINS),
+                triton.cdiv(channels, meta["CHANNEL_BLOCK"]),
+                batch_size,
+            )
 
-        _backward_kernel[grid](
-            mel,
-            conv_weight,
-            conv_bias,
-            taps_bin0,
-            taps_bin1,
-            grad_output,
-            grad_conv_weight,
-            grad_conv_bias,
-            acc_bin0,
-            acc_bin1,
-            grad_depth_bias,
-            mel_lengths,
-            relu_out_lengths,
-            out_lengths,
-            pad_start,
-            channels,
-            out_time,
-            out_freq,
-            mel_freq,
-            relu_out_freq,
-            batch_size,
-            mel.stride(0),
-            mel.stride(2),
-            grad_output.stride(0),
-            grad_output.stride(1),
-            grad_output.stride(2),
-        )
+        # Weights and biases have already been rounded by the forward. Widen the
+        # storage here so that contributions across tiles accumulate in FP32.
+        if grad_output.numel():
+            with torch.cuda.device(grad_output.device):
+                _backward_kernel[grid](
+                    # A padded output can be nonempty even though every mel load is masked.
+                    mel_ptr=mel if mel.numel() else mel.new_empty(1),
+                    conv_weight_ptr=conv_weight.float(),
+                    conv_bias_ptr=conv_bias.float(),
+                    taps_bin0_ptr=taps_bin0.float(),
+                    taps_bin1_ptr=taps_bin1.float(),
+                    depth_bias_ptr=depth_bias.float(),
+                    output_ptr=grad_output,
+                    mel_len_ptr=mel_lengths,
+                    relu_out_len_ptr=relu_out_lengths,
+                    out_len_ptr=out_lengths,
+                    pad_start=pad_start,
+                    channels=channels,
+                    out_time=out_time,
+                    out_freq=out_freq,
+                    mel_freq=mel_freq,
+                    relu_out_freq=relu_out_freq,
+                    mel_batch_stride=mel.stride(0),
+                    mel_time_stride=mel.stride(2),
+                    out_batch_stride=grad_output.stride(0),
+                    out_time_stride=grad_output.stride(1),
+                    out_freq_stride=grad_output.stride(2),
+                    grad_conv_weight_ptr=grad_conv_weight,
+                    grad_conv_bias_ptr=grad_conv_bias,
+                    grad_taps_bin0_ptr=acc_bin0,
+                    grad_taps_bin1_ptr=acc_bin1,
+                    grad_depth_bias_ptr=grad_depth_bias,
+                )
         # Undo `_build_bin_taps`: each bin accumulated into the columns it read.
         grad_depth_weight = (_as_window(acc_bin0)[..., :KERNEL] + _as_window(acc_bin1)[..., STRIDE:]).reshape(
             channels, TAPS
@@ -536,7 +411,7 @@ class _FusedSubsampling(torch.autograd.Function):
         conv_w_dtype, conv_b_dtype, depth_w_dtype, depth_b_dtype = ctx.param_dtypes
         return (
             None,  # mel
-            grad_conv_weight[:, :TAPS].view(channels, 1, KERNEL, KERNEL).to(conv_w_dtype),
+            grad_conv_weight.to(conv_w_dtype),
             grad_conv_bias.to(conv_b_dtype),
             grad_depth_weight.view(channels, 1, KERNEL, KERNEL).to(depth_w_dtype),
             grad_depth_bias.to(depth_b_dtype),
